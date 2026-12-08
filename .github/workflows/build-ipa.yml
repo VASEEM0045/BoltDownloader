@@ -1,0 +1,166 @@
+name: Build Bolt Downloader IPA (iOS 17 TrollStore)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ "v*" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools (xcodegen, cmake, ldid)
+        run: |
+          brew update
+          brew install xcodegen cmake ldid
+
+      - name: Select Xcode
+        run: |
+          if [ -d "/Applications/Xcode_15.4.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_15.4.app
+          fi
+          xcodebuild -version
+
+      - name: Cache static libtorrent + OpenSSL (iOS arm64)
+        id: lt-cache
+        uses: actions/cache@v4
+        with:
+          path: Vendor/libtorrent
+          key: lt-2.0.11-openssl-3.0.15-boost-1.86.0-ios14-arm64
+
+      - name: Compile libtorrent 2.0.11 + OpenSSL 3.0.15 (iOS arm64, minos 14.0)
+        if: steps.lt-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          LT_VER=2.0.11
+          BOOST_VER=1.86.0
+          OPENSSL_VER=3.0.15
+          NCPU=$(sysctl -n hw.ncpu)
+          ROOT=$(pwd)
+
+          mkdir -p work Vendor/libtorrent/lib Vendor/libtorrent/include
+          cd work
+
+          curl -sSL -o boost.tar.bz2 "https://archives.boost.io/release/$BOOST_VER/source/boost_1_86_0.tar.bz2"
+          tar xjf boost.tar.bz2
+
+          curl -sSL -o lt.tar.gz "https://codeload.github.com/arvidn/libtorrent/tar.gz/refs/tags/v$LT_VER"
+          tar xzf lt.tar.gz
+
+          curl -sSL -o ts.tar.gz "https://codeload.github.com/arvidn/try_signal/tar.gz/refs/heads/master"
+          tar xzf ts.tar.gz
+          mkdir -p libtorrent-$LT_VER/deps/try_signal
+          cp try_signal-master/*.cpp try_signal-master/*.hpp libtorrent-$LT_VER/deps/try_signal/
+
+          curl -sSL -o openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VER/openssl-$OPENSSL_VER.tar.gz"
+          tar xzf openssl.tar.gz
+          cd openssl-$OPENSSL_VER
+          export CROSS_TOP="$(xcode-select -p)/Platforms/iPhoneOS.platform/Developer"
+          export CROSS_SDK=iPhoneOS.sdk
+          ./Configure ios64-cross no-shared no-tests no-async no-legacy \
+            --prefix="$ROOT/work/openssl-ios" --openssldir=/etc/ssl -mios-version-min=14.0
+          make -j"$NCPU" build_libs
+          make install_sw
+          cd ..
+
+          cmake -S libtorrent-$LT_VER -B lt-build -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -Ddeprecated-functions=OFF \
+            -Dwebtorrent=OFF \
+            -DCMAKE_CXX_STANDARD=17 \
+            -DCMAKE_CXX_FLAGS="-DTORRENT_HAVE_MMAP=0 -DNDEBUG" \
+            -DBOOST_ROOT="$ROOT/work/boost_1_86_0" \
+            -DBoost_INCLUDE_DIR="$ROOT/work/boost_1_86_0" \
+            -DBoost_NO_SYSTEM_PATHS=ON \
+            -DOPENSSL_ROOT_DIR="$ROOT/work/openssl-ios" \
+            -DOPENSSL_INCLUDE_DIR="$ROOT/work/openssl-ios/include" \
+            -DOPENSSL_SSL_LIBRARY="$ROOT/work/openssl-ios/lib/libssl.a" \
+            -DOPENSSL_CRYPTO_LIBRARY="$ROOT/work/openssl-ios/lib/libcrypto.a" \
+            -DOPENSSL_USE_STATIC_LIBS=ON
+
+          cmake --build lt-build --config Release --parallel "$NCPU"
+
+          LIB=$(find "$ROOT/work/lt-build" -name "libtorrent-rasterbar.a" | head -1)
+          cp "$LIB" "$ROOT/Vendor/libtorrent/lib/"
+          cp "$ROOT/work/openssl-ios/lib/libssl.a" "$ROOT/work/openssl-ios/lib/libcrypto.a" "$ROOT/Vendor/libtorrent/lib/"
+          cp -R "$ROOT/work/libtorrent-$LT_VER/include/libtorrent" "$ROOT/Vendor/libtorrent/include/"
+          cp -R "$ROOT/work/openssl-ios/include/openssl" "$ROOT/Vendor/libtorrent/include/"
+          cp -R "$ROOT/work/boost_1_86_0/boost" "$ROOT/Vendor/libtorrent/include/"
+
+          cd "$ROOT"
+          rm -rf work
+
+      - name: Generate Xcode Project with XcodeGen
+        run: xcodegen generate
+
+      - name: Build Unsigned Release Archive (iOS 17.0 arm64)
+        run: |
+          xcodebuild archive \
+            -project BoltDownloader.xcodeproj \
+            -scheme BoltDownloader \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath build/BoltDownloader.xcarchive \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Apply ldid Entitlements & Verify iOS 17 Binary Compatibility
+        run: |
+          set -euo pipefail
+          mkdir -p build/Payload
+          cp -R build/BoltDownloader.xcarchive/Products/Applications/BoltDownloader.app build/Payload/
+
+          # Embed entitlements via ldid so TrollStore preserves App Group (group.com.vntm.bolt)
+          ldid -SBoltShareExtension/BoltShareExtension.entitlements build/Payload/BoltDownloader.app/PlugIns/BoltShareExtension.appex/BoltShareExtension
+          ldid -SBoltDownloader/BoltDownloader.entitlements build/Payload/BoltDownloader.app/BoltDownloader
+
+          echo "=== Verifying Mach-O Deployment Target & Weak SwiftUICore ==="
+          for BIN in \
+            build/Payload/BoltDownloader.app/BoltDownloader \
+            build/Payload/BoltDownloader.app/PlugIns/BoltShareExtension.appex/BoltShareExtension
+          do
+            echo "Checking $BIN"
+            vtool -show-build "$BIN"
+            if otool -L "$BIN" | grep -E "SwiftUICore\.framework" | grep -vq "weak"; then
+              echo "ERROR: $BIN strongly links SwiftUICore.framework!"
+              otool -L "$BIN"
+              exit 1
+            fi
+          done
+
+          mkdir -p out
+          (cd build && zip -qry ../out/BoltDownloader-v1.0.0-ios17-trollstore.ipa Payload)
+          (cd out && shasum -a 256 BoltDownloader-v1.0.0-ios17-trollstore.ipa > BoltDownloader-v1.0.0-ios17-trollstore.ipa.sha256)
+          ls -lh out/
+          cat out/BoltDownloader-v1.0.0-ios17-trollstore.ipa.sha256
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BoltDownloader-iOS17-TrollStore-IPA
+          path: out/
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" out/* \
+            --title "Bolt Downloader ${GITHUB_REF_NAME} (iOS 17.0+ TrollStore)" \
+            --notes "Clean-room iOS 17.0+ TrollStore build with Multi-Theme Studio, Dual-Radio Boost, native libtorrent 2.0.11, AdGuard browser, Share Extension, sequential 4 MiB USB export, and SHA-256 verification."

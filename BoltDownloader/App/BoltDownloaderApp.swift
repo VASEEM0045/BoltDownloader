@@ -1,0 +1,34 @@
+import SwiftUI
+
+@main
+struct BoltDownloaderApp: App {
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var themeManager = ThemeManager.shared
+    @StateObject private var coordinator = DownloadCoordinator.shared
+    @StateObject private var settings = AppSettings.shared
+    @StateObject private var interfaceMonitor = InterfaceAvailabilityMonitor.shared
+
+    var body: some Scene {
+        WindowGroup {
+            RootTabView()
+                .environmentObject(themeManager)
+                .environmentObject(coordinator)
+                .environmentObject(settings)
+                .environmentObject(interfaceMonitor)
+                .preferredColorScheme(themeManager.tokens.colorScheme)
+                .onOpenURL { url in
+                    coordinator.handleIncomingURL(url)
+                }
+                .onChange(of: scenePhase) { _, newPhase in
+                    switch newPhase {
+                    case .active:
+                        coordinator.consumeSharedHandoffs()
+                    case .background:
+                        coordinator.saveTorrentCheckpoints()
+                    default:
+                        break
+                    }
+                }
+        }
+    }
+}

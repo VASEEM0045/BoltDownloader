@@ -1,0 +1,46 @@
+[
+  {
+    "trigger": {
+      "url-filter": ".*(doubleclick\\.net|googlesyndication\\.com|googleadservices\\.com|adservice\\.google\\.|pagead2\\.googlesyndication\\.com).*"
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*(google-analytics\\.com|googletagmanager\\.com|analytics\\.tiktok\\.com|connect\\.facebook\\.net/en_US/fbevents\\.js|hotjar\\.com|mixpanel\\.com|segment\\.io|amplitude\\.com).*"
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*(adnxs\\.com|adsrvr\\.org|criteo\\.com|outbrain\\.com|taboola\\.com|pubmatic\\.com|rubiconproject\\.com|openx\\.net|casalemedia\\.com|quantserve\\.com|scorecardresearch\\.com).*"
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*(popads\\.net|popcash\\.net|propellerads\\.com|exoclick\\.com|juicyads\\.com|trafficjunky\\.net|adsterra\\.com|hilltopads\\.net|clickadu\\.com|monetag\\.com).*"
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*(/ads/|/adserver|/adframe|/popunder|/interstitial|banner_ad|sponsor_ad).*"
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "resource-type": ["popup"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": { "url-filter": ".*" },
+    "action": {
+      "type": "css-display-none",
+      "selector": "ins.adsbygoogle, [id^='google_ads_'], [class*='ad-banner'], [class*='ad_banner'], [id*='taboola-'], [id*='outbrain_']"
+    }
+  }
+]
