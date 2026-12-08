@@ -17,10 +17,6 @@ settings:
     CODE_SIGNING_REQUIRED: NO
     CODE_SIGN_IDENTITY: ""
     DEVELOPMENT_TEAM: ""
-    OTHER_LDFLAGS:
-      - "$(inherited)"
-      - "-weak_framework"
-      - "SwiftUICore"
 
 targets:
   BoltDownloader:
@@ -51,8 +47,6 @@ targets:
           - "$(PROJECT_DIR)/Vendor/libtorrent/lib"
         OTHER_LDFLAGS:
           - "$(inherited)"
-          - "-weak_framework"
-          - "SwiftUICore"
           - "-ltorrent-rasterbar"
           - "-lssl"
           - "-lcrypto"
@@ -85,10 +79,6 @@ targets:
         PRODUCT_NAME: BoltShareExtension
         INFOPLIST_FILE: BoltShareExtension/Info.plist
         CODE_SIGN_ENTITLEMENTS: BoltShareExtension/BoltShareExtension.entitlements
-        OTHER_LDFLAGS:
-          - "$(inherited)"
-          - "-weak_framework"
-          - "SwiftUICore"
 
 schemes:
   BoltDownloader:
