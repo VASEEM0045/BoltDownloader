@@ -29,21 +29,30 @@ struct RootTabView: View {
         ZStack(alignment: .bottom) {
             tokens.background.ignoresSafeArea()
 
-            Group {
-                switch selectedTab {
-                case .transfers:
-                    TransfersView(onOpenBrowserForRefresh: {
-                        selectedTab = .browser
-                    })
-                case .browser:
-                    BrowserView(onTransferQueued: {
-                        selectedTab = .transfers
-                    })
-                case .vault:
-                    VaultView()
-                case .studio:
-                    SettingsView()
-                }
+            ZStack {
+                TransfersView(onOpenBrowserForRefresh: {
+                    selectedTab = .browser
+                })
+                .opacity(selectedTab == .transfers ? 1 : 0)
+                .allowsHitTesting(selectedTab == .transfers)
+                .zIndex(selectedTab == .transfers ? 1 : 0)
+
+                BrowserView(onTransferQueued: {
+                    selectedTab = .transfers
+                })
+                .opacity(selectedTab == .browser ? 1 : 0)
+                .allowsHitTesting(selectedTab == .browser)
+                .zIndex(selectedTab == .browser ? 1 : 0)
+
+                VaultView()
+                    .opacity(selectedTab == .vault ? 1 : 0)
+                    .allowsHitTesting(selectedTab == .vault)
+                    .zIndex(selectedTab == .vault ? 1 : 0)
+
+                SettingsView()
+                    .opacity(selectedTab == .studio ? 1 : 0)
+                    .allowsHitTesting(selectedTab == .studio)
+                    .zIndex(selectedTab == .studio ? 1 : 0)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(.bottom, 74)

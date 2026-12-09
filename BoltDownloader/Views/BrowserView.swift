@@ -58,16 +58,20 @@ struct BrowserView: View {
                                 .foregroundStyle(settings.adGuardEnabled ? tokens.success : tokens.textSecondary)
                         }
 
-                        TextField("Search or enter URL...", text: $browser.addressText)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                            .submitLabel(.go)
-                            .font(tokens.telemetryFont(size: 13, weight: .medium))
-                            .foregroundStyle(tokens.textPrimary)
-                            .onSubmit {
+                        SelectableURLTextField(
+                            text: $browser.addressText,
+                            placeholder: "Search or enter URL...",
+                            textColor: UIColor(tokens.textPrimary),
+                            placeholderColor: UIColor(tokens.textSecondary),
+                            tintColor: UIColor(tokens.accent),
+                            onSubmit: {
                                 browser.navigate(to: browser.addressText)
+                            },
+                            onShare: { url in
+                                browser.shareSheetURL = url
                             }
+                        )
+                        .frame(height: 24)
 
                         Button {
                             browser.toggleBookmark(title: currentTitle, urlString: currentURL)
@@ -102,13 +106,20 @@ struct BrowserView: View {
                             .padding(.top, 4)
                     }
 
-                    BoltWebViewContainer(
-                        tabID: browser.activeTabID,
-                        initialURLString: browser.activeTab?.urlString ?? "https://duckduckgo.com",
-                        adGuardEnabled: settings.adGuardEnabled,
-                        store: browser,
-                        onCompletedRefresh: onTransferQueued
-                    )
+                    ZStack {
+                        ForEach(browser.tabs) { tab in
+                            BoltWebViewContainer(
+                                tabID: tab.id,
+                                initialURLString: tab.urlString,
+                                adGuardEnabled: settings.adGuardEnabled,
+                                store: browser,
+                                onCompletedRefresh: onTransferQueued
+                            )
+                            .opacity(tab.id == browser.activeTabID ? 1 : 0)
+                            .allowsHitTesting(tab.id == browser.activeTabID)
+                            .zIndex(tab.id == browser.activeTabID ? 1 : 0)
+                        }
+                    }
                     .padding(.top, 6)
 
                     // Bottom navigation toolbar
@@ -158,8 +169,7 @@ struct BrowserView: View {
                     .background(tokens.surface)
                 }
             }
-            .navigationTitle("AdGuard Browser")
-            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .navigationBar)
             .onChange(of: coordinator.requestedBrowserNavigationURL) { _, targetURL in
                 if let targetURL {
                     coordinator.requestedBrowserNavigationURL = nil
@@ -627,17 +637,6 @@ private struct BoltWebViewContainer: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
-        if context.coordinator.tabID != tabID {
-            context.coordinator.tabID = tabID
-            if let existing = store.webViews[tabID], existing !== uiView {
-                if let url = URL(string: initialURLString) {
-                    uiView.load(URLRequest(url: url))
-                }
-            } else if let url = URL(string: initialURLString), uiView.url == nil {
-                uiView.load(URLRequest(url: url))
-            }
-        }
-
         if context.coordinator.appliedAdGuardState != adGuardEnabled {
             context.coordinator.appliedAdGuardState = adGuardEnabled
             Task {
@@ -783,6 +782,151 @@ private struct BoltWebViewContainer: UIViewRepresentable {
             Task { @MainActor in
                 self.store.updateTabState(id: self.tabID, title: webView.title, url: webView.url?.absoluteString, wv: webView, recordHistory: true)
             }
+        }
+    }
+}
+
+// MARK: - Auto-Selecting URL TextField with Cut/Copy/Paste/Share Edit Menu (Req #4)
+
+private struct SelectableURLTextField: UIViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    let textColor: UIColor
+    let placeholderColor: UIColor
+    let tintColor: UIColor
+    let onSubmit: () -> Void
+    let onShare: (URL) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UITextField {
+        let tf = UITextField(frame: .zero)
+        tf.delegate = context.coordinator
+        tf.font = .monospacedSystemFont(ofSize: 13, weight: .medium)
+        tf.autocapitalizationType = .none
+        tf.autocorrectionType = .no
+        tf.spellCheckingType = .no
+        tf.keyboardType = .URL
+        tf.returnKeyType = .go
+        tf.clearButtonMode = .whileEditing
+        tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tf.addTarget(context.coordinator, action: #selector(Coordinator.textChanged(_:)), for: .editingChanged)
+
+        let interaction = UIEditMenuInteraction(delegate: context.coordinator)
+        tf.addInteraction(interaction)
+        context.coordinator.editMenuInteraction = interaction
+
+        applyAppearance(tf)
+        tf.text = text
+        return tf
+    }
+
+    func updateUIView(_ uiView: UITextField, context: Context) {
+        context.coordinator.parent = self
+        if !uiView.isFirstResponder && uiView.text != text {
+            uiView.text = text
+        }
+        applyAppearance(uiView)
+    }
+
+    private func applyAppearance(_ tf: UITextField) {
+        tf.textColor = textColor
+        tf.tintColor = tintColor
+        tf.attributedPlaceholder = NSAttributedString(
+            string: placeholder,
+            attributes: [.foregroundColor: placeholderColor]
+        )
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate, UIEditMenuInteractionDelegate {
+        var parent: SelectableURLTextField
+        var editMenuInteraction: UIEditMenuInteraction?
+
+        init(parent: SelectableURLTextField) {
+            self.parent = parent
+        }
+
+        @objc func textChanged(_ sender: UITextField) {
+            parent.text = sender.text ?? ""
+        }
+
+        func textFieldDidBeginEditing(_ textField: UITextField) {
+            DispatchQueue.main.async {
+                textField.selectAll(nil)
+                if let current = textField.text, !current.isEmpty,
+                   let interaction = self.editMenuInteraction {
+                    let config = UIEditMenuConfiguration(
+                        identifier: nil,
+                        sourcePoint: CGPoint(x: textField.bounds.midX, y: textField.bounds.minY)
+                    )
+                    interaction.presentEditMenu(with: config)
+                }
+            }
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            textField.resignFirstResponder()
+            parent.onSubmit()
+            return true
+        }
+
+        func textField(
+            _ textField: UITextField,
+            editMenuForCharactersIn range: NSRange,
+            suggestedActions: [UIMenuElement]
+        ) -> UIMenu? {
+            let shareAction = UIAction(title: "Share", image: UIImage(systemName: "square.and.arrow.up")) { [weak self] _ in
+                guard let raw = textField.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let url = URL(string: raw.contains("://") ? raw : "https://\(raw)") else { return }
+                textField.resignFirstResponder()
+                self?.parent.onShare(url)
+            }
+            return UIMenu(children: suggestedActions + [shareAction])
+        }
+
+        func editMenuInteraction(
+            _ interaction: UIEditMenuInteraction,
+            menuFor configuration: UIEditMenuConfiguration,
+            suggestedActions: [UIMenuElement]
+        ) -> UIMenu? {
+            guard let tf = interaction.view as? UITextField else { return nil }
+            let cutAction = UIAction(title: "Cut", image: UIImage(systemName: "scissors")) { _ in
+                if let text = tf.text, !text.isEmpty {
+                    UIPasteboard.general.string = text
+                    tf.text = ""
+                    self.parent.text = ""
+                }
+            }
+            let copyAction = UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { _ in
+                if let text = tf.text, !text.isEmpty {
+                    UIPasteboard.general.string = text
+                }
+            }
+            let pasteAction = UIAction(title: "Paste", image: UIImage(systemName: "doc.on.clipboard")) { _ in
+                if let clip = UIPasteboard.general.string {
+                    tf.text = clip
+                    self.parent.text = clip
+                }
+            }
+            let shareAction = UIAction(title: "Share", image: UIImage(systemName: "square.and.arrow.up")) { _ in
+                guard let raw = tf.text?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+                      let url = URL(string: raw.contains("://") ? raw : "https://\(raw)") else { return }
+                tf.resignFirstResponder()
+                self.parent.onShare(url)
+            }
+            var actions: [UIMenuElement] = []
+            if let text = tf.text, !text.isEmpty {
+                actions.append(contentsOf: [cutAction, copyAction])
+            }
+            if UIPasteboard.general.hasStrings {
+                actions.append(pasteAction)
+            }
+            if let text = tf.text, !text.isEmpty {
+                actions.append(shareAction)
+            }
+            return actions.isEmpty ? nil : UIMenu(children: actions)
         }
     }
 }

@@ -109,13 +109,19 @@ struct AddTransferSheet: View {
 
                         Button {
                             let cleanInput = inputURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let isMagnet = cleanInput.lowercased().hasPrefix("magnet:")
+                            let sha = expectedSHA256.isEmpty ? nil : expectedSHA256
+                            let ref = referrerURL.isEmpty ? nil : referrerURL
+                            let boost = boostEnabled
                             dismiss()
-                            coordinator.addInput(
-                                cleanInput,
-                                expectedSHA256: expectedSHA256.isEmpty ? nil : expectedSHA256,
-                                boostEnabled: boostEnabled,
-                                referrerURL: referrerURL.isEmpty ? nil : referrerURL
-                            )
+                            if isMagnet {
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 350_000_000)
+                                    coordinator.addInput(cleanInput, expectedSHA256: sha, boostEnabled: boost, referrerURL: ref)
+                                }
+                            } else {
+                                coordinator.addInput(cleanInput, expectedSHA256: sha, boostEnabled: boost, referrerURL: ref)
+                            }
                         } label: {
                             HStack {
                                 Image(systemName: "bolt.fill")
@@ -145,12 +151,22 @@ struct AddTransferSheet: View {
             }
             .fileImporter(
                 isPresented: $showingTorrentPicker,
-                allowedContentTypes: [UTType(filenameExtension: "torrent") ?? .data],
+                allowedContentTypes: [
+                    UTType(filenameExtension: "torrent"),
+                    UTType("org.bittorrent.torrent"),
+                    .data,
+                    .item
+                ].compactMap { $0 },
                 allowsMultipleSelection: false
             ) { result in
-                if case .success(let urls) = result, let first = urls.first {
-                    dismiss()
-                    coordinator.beginTorrentFilePreview(url: first)
+                switch result {
+                case .success(let urls):
+                    if let first = urls.first {
+                        coordinator.beginTorrentFilePreview(url: first, presentDelaySeconds: 0.35)
+                        dismiss()
+                    }
+                case .failure(let error):
+                    coordinator.bannerMessage = "Could not open file: \(error.localizedDescription)"
                 }
             }
         }

@@ -80,6 +80,8 @@ public final class BoltBrowserStore: ObservableObject {
     public var webViews: [UUID: WKWebView] = [:]
     private let legacyTabsURL: URL
     private let stateURL: URL
+    private var lastInterceptedURL: String?
+    private var lastInterceptedAt: Date?
 
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -262,6 +264,19 @@ public final class BoltBrowserStore: ObservableObject {
         onCompletedRefresh: @escaping () -> Void
     ) {
         let urlStr = url.absoluteString
+        let now = Date()
+
+        // Never re-open or start duplicate popups if one is already open or just fired
+        if pendingPrompt != nil || DownloadCoordinator.shared.pendingTorrentPreview != nil {
+            return
+        }
+        if let prevURL = lastInterceptedURL, prevURL == urlStr,
+           let prevAt = lastInterceptedAt, now.timeIntervalSince(prevAt) < 2.5 {
+            return
+        }
+        lastInterceptedURL = urlStr
+        lastInterceptedAt = now
+
         let currentPageURL = webViews[activeTabID]?.url?.absoluteString ?? activeTab?.urlString
 
         if url.scheme?.lowercased() == "magnet" {

@@ -35,6 +35,62 @@ public struct RemoteFileProbeResult: Sendable {
     public let eTag: String?
     public let lastModified: String?
 
+    /// Header-only URLSession delegate that cancels immediately once response headers arrive,
+    /// guaranteeing 0 body bytes are downloaded even if a server ignores `Range` and returns 200 OK.
+    private final class HeaderOnlyProbeDelegate: NSObject, URLSessionDataDelegate {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<HTTPURLResponse, Error>?
+        private var didFinish = false
+
+        func probe(request: URLRequest) async throws -> HTTPURLResponse {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 15
+            let session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
+
+            return try await withCheckedThrowingContinuation { cont in
+                lock.lock()
+                self.continuation = cont
+                lock.unlock()
+                let task = session.dataTask(with: request)
+                task.resume()
+            }
+        }
+
+        private func finish(_ result: Result<HTTPURLResponse, Error>) {
+            lock.lock()
+            guard !didFinish, let cont = continuation else {
+                lock.unlock()
+                return
+            }
+            didFinish = true
+            continuation = nil
+            lock.unlock()
+            cont.resume(with: result)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            completionHandler(.cancel)
+            if let http = response as? HTTPURLResponse {
+                finish(.success(http))
+            } else {
+                finish(.failure(BoostError.badHTTPStatus(-1)))
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let error {
+                let ns = error as NSError
+                if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled {
+                    return
+                }
+                finish(.failure(error))
+            } else {
+                finish(.failure(BoostError.badHTTPStatus(-1)))
+            }
+        }
+    }
+
     public static func inspect(url: URL) async throws -> RemoteFileProbeResult {
         var req = URLRequest(url: url)
         req.httpMethod = "HEAD"
@@ -60,16 +116,13 @@ public struct RemoteFileProbeResult: Sendable {
             }
         }
 
-        // Byte-range 0-0 GET probe (verifies real 206 Partial Content support)
+        // Header-only byte-range 0-0 GET probe (cancels immediately on headers; never downloads body!)
         var rangeReq = URLRequest(url: url)
         rangeReq.httpMethod = "GET"
         rangeReq.setValue("bytes=0-0", forHTTPHeaderField: "Range")
         rangeReq.timeoutInterval = 15
 
-        let (_, rResponse) = try await URLSession.shared.data(for: rangeReq)
-        guard let rHttp = rResponse as? HTTPURLResponse else {
-            throw BoostError.badHTTPStatus(-1)
-        }
+        let rHttp = try await HeaderOnlyProbeDelegate().probe(request: rangeReq)
         guard (200..<300).contains(rHttp.statusCode) else {
             throw BoostError.badHTTPStatus(rHttp.statusCode)
         }

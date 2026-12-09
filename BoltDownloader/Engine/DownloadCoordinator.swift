@@ -151,7 +151,7 @@ public final class DownloadCoordinator: ObservableObject {
         }
     }
 
-    public func beginTorrentFilePreview(url: URL) {
+    public func beginTorrentFilePreview(url: URL, presentDelaySeconds: Double = 0) {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
 
@@ -161,12 +161,16 @@ public final class DownloadCoordinator: ObservableObject {
             if FileManager.default.fileExists(atPath: copied.path) {
                 try FileManager.default.removeItem(at: copied)
             }
-            try FileManager.default.copyItem(at: url, to: copied)
+            if let rawData = try? Data(contentsOf: url) {
+                try rawData.write(to: copied, options: .atomic)
+            } else {
+                try FileManager.default.copyItem(at: url, to: copied)
+            }
             let preview = try torrentManager.inspectTorrentFile(at: copied)
             let mapped = preview.files.map { fi in
                 TorrentFileEntry(id: fi.index, path: fi.path, size: fi.size, downloaded: 0, priority: 4)
             }
-            pendingTorrentPreview = PendingTorrentPreview(
+            let builtPreview = PendingTorrentPreview(
                 id: id,
                 isMagnet: false,
                 sourceString: url.lastPathComponent,
@@ -178,6 +182,14 @@ public final class DownloadCoordinator: ObservableObject {
                 peersConnected: 0,
                 files: mapped
             )
+            if presentDelaySeconds > 0 {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(presentDelaySeconds * 1_000_000_000))
+                    self?.pendingTorrentPreview = builtPreview
+                }
+            } else {
+                pendingTorrentPreview = builtPreview
+            }
         } catch {
             try? FileManager.default.removeItem(at: copied)
             bannerMessage = "Failed to inspect .torrent: \(error.localizedDescription)"
@@ -688,6 +700,8 @@ public final class DownloadCoordinator: ObservableObject {
                             TorrentFileEntry(id: fi.index, path: fi.path, size: fi.size, downloaded: 0, priority: 4)
                         }
                         preview.totalBytes = match.files.reduce(Int64(0)) { $0 + $1.size }
+                        // Immediately pause magnet once metadata arrives until user taps Download Now
+                        torrentManager.pause(infoHash: preview.infoHash)
                     }
                 }
                 pendingTorrentPreview = preview
