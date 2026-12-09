@@ -63,7 +63,7 @@ public final class TorrentManager: ObservableObject {
 
     public func startMagnetMetadataPreview(_ magnet: String, id: UUID) throws -> String {
         var errText: NSString?
-        guard let hash = bridge.addMagnetForMetadataPreview(magnet, saveSubpath: id.uuidString, errorText: &errText) else {
+        guard let hash = bridge.addMagnet(forMetadataPreview: magnet, saveSubpath: id.uuidString, errorText: &errText) else {
             throw NSError(
                 domain: "BoltTorrent",
                 code: 1,
