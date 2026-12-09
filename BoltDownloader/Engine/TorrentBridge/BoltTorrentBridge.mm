@@ -44,7 +44,7 @@ std::string hexFromInfoHashes(const lt::info_hash_t &ih) {
 }
 
 NSString *stateStringForStatus(const lt::torrent_status &st) {
-    if ((st.flags & lt::torrent_flags::paused) && !st.auto_managed) {
+    if ((st.flags & lt::torrent_flags::paused) && !(st.flags & lt::torrent_flags::auto_managed)) {
         return @"Paused";
     }
     switch (st.state) {
@@ -262,7 +262,8 @@ NSString *stateStringForStatus(const lt::torrent_status &st) {
         item.totalUploaded = st.all_time_upload;
         item.peers = st.num_peers;
         item.seeds = st.num_seeds;
-        item.paused = ((st.flags & lt::torrent_flags::paused) != lt::torrent_flags_t{}) && !st.auto_managed;
+        item.paused = ((st.flags & lt::torrent_flags::paused) != lt::torrent_flags_t{}) &&
+                      ((st.flags & lt::torrent_flags::auto_managed) == lt::torrent_flags_t{});
         item.finished = st.is_finished || st.is_seeding;
         item.hasMetadata = st.has_metadata;
         item.stateText = stateStringForStatus(st);
