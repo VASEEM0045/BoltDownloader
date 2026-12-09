@@ -57,9 +57,9 @@ jobs:
           fi
           xcodebuild -version
 
-      - name: Cache static libtorrent + OpenSSL (iOS arm64)
+      - name: Restore cached static libtorrent + OpenSSL (iOS arm64)
         id: lt-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: Vendor/libtorrent
           key: lt-2.0.11-openssl-3.0.15-boost-1.86.0-ios14-arm64
@@ -129,6 +129,13 @@ jobs:
 
           cd "$ROOT"
           rm -rf work
+
+      - name: Save static libtorrent + OpenSSL cache immediately
+        if: steps.lt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: Vendor/libtorrent
+          key: lt-2.0.11-openssl-3.0.15-boost-1.86.0-ios14-arm64
 
       - name: Generate Xcode Project with XcodeGen
         run: xcodegen generate

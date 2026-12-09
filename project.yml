@@ -60,8 +60,15 @@ targets:
         GCC_PREPROCESSOR_DEFINITIONS:
           - "$(inherited)"
           - "TORRENT_HAVE_MMAP=0"
-          - "BOOST_ASIO_HAS_STD_CHRONO=1"
+          - "TORRENT_NO_DEPRECATE=1"
+          - "TORRENT_ABI_VERSION=3"
           - "TORRENT_USE_OPENSSL=1"
+          - "TORRENT_USE_LIBCRYPTO=1"
+          - "TORRENT_SSL_PEERS=1"
+          - "OPENSSL_NO_SSL2=1"
+          - "BOOST_ALL_NO_LIB=1"
+          - "BOOST_ASIO_NO_DEPRECATED=1"
+          - "BOOST_ASIO_HAS_STD_CHRONO=1"
     dependencies:
       - target: BoltShareExtension
         embed: true
