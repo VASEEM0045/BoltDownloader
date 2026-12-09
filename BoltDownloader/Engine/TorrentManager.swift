@@ -82,7 +82,7 @@ public final class TorrentManager: ObservableObject {
     }
 
     public func setFilePriority(_ priority: Int, fileIndex: Int, infoHash: String) {
-        bridge.setFilePriority(priority, atIndex: fileIndex, forHash: infoHash)
+        bridge.setFilePriority(priority, at: fileIndex, forHash: infoHash)
     }
 
     public func saveAllResumeData(hashes: [String]) {
