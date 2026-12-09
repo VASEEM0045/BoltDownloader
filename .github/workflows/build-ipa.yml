@@ -16,10 +16,39 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build tools (xcodegen, cmake, ldid)
+      - name: Install build tools (xcodegen, cmake, ldid without Homebrew)
         run: |
-          brew update
-          brew install xcodegen cmake ldid
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+
+          # xcodegen (universal binary)
+          curl -fsSL -o /tmp/xcodegen.zip "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip"
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-dist
+          cp /tmp/xcodegen-dist/xcodegen/bin/xcodegen "$HOME/.local/bin/xcodegen"
+          chmod +x "$HOME/.local/bin/xcodegen"
+
+          # ldid (Procursus prebuilt binary matching runner arch)
+          ARCH=$(uname -m)
+          if [ "$ARCH" = "arm64" ]; then
+            LDID_URL="https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_arm64"
+          else
+            LDID_URL="https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64"
+          fi
+          curl -fsSL -o "$HOME/.local/bin/ldid" "$LDID_URL"
+          chmod +x "$HOME/.local/bin/ldid"
+
+          # cmake fallback if not already preinstalled
+          if ! command -v cmake >/dev/null 2>&1; then
+            curl -fsSL -o /tmp/cmake.tar.gz "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-macos-universal.tar.gz"
+            tar xzf /tmp/cmake.tar.gz -C /tmp
+            ln -sf /tmp/cmake-3.31.6-macos-universal/CMake.app/Contents/bin/cmake "$HOME/.local/bin/cmake"
+          fi
+
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          xcodegen --version
+          cmake --version
+          which ldid
 
       - name: Select Xcode
         run: |
