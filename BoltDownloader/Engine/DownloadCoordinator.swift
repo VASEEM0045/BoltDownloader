@@ -8,6 +8,9 @@ public final class DownloadCoordinator: ObservableObject {
     @Published public private(set) var items: [DownloadItem] = []
     @Published public var exportProgressByID: [UUID: Double] = [:]
     @Published public var bannerMessage: String?
+    @Published public var pendingTorrentPreview: PendingTorrentPreview?
+    @Published public var refreshingLinkForItemID: UUID?
+    @Published public var requestedBrowserNavigationURL: String?
 
     private let torrentManager = TorrentManager()
     private var activeBoostJobs: [UUID: DualBoostJob] = [:]
@@ -24,6 +27,11 @@ public final class DownloadCoordinator: ObservableObject {
             self?.applyTorrentStatuses(statuses)
         }
 
+        BackgroundKeepAliveManager.shared.configure { [weak self] in
+            guard let self else { return false }
+            return self.items.contains { $0.state == .downloading || $0.state == .verifying } || self.pendingTorrentPreview != nil
+        }
+
         restoreTorrents()
         consumeSharedHandoffs()
     }
@@ -38,6 +46,11 @@ public final class DownloadCoordinator: ObservableObject {
         self.items = decoded.map { item in
             var copy = item
             if copy.kind == .httpBoost && (copy.state == .downloading || copy.state == .verifying) {
+                // Close any prior elapsed run window cleanly and mark paused ready for auto/manual resume
+                if let started = copy.activeRunStartedAt {
+                    copy.accumulatedElapsedSeconds += max(0, copy.updatedAt.timeIntervalSince(started))
+                    copy.activeRunStartedAt = nil
+                }
                 copy.state = .paused
                 copy.wifiBytesPerSec = 0
                 copy.cellularBytesPerSec = 0
@@ -52,6 +65,7 @@ public final class DownloadCoordinator: ObservableObject {
         if let data = try? JSONEncoder().encode(items) {
             try? data.write(to: persistenceURL, options: .atomic)
         }
+        BackgroundKeepAliveManager.shared.updateDemand()
     }
 
     private func restoreTorrents() {
@@ -59,9 +73,20 @@ public final class DownloadCoordinator: ObservableObject {
             if let hash = item.torrentStats?.infoHash, !hash.isEmpty {
                 torrentManager.restoreSavedTorrent(infoHash: hash, id: item.id)
             } else if item.sourceURL.lowercased().hasPrefix("magnet:") {
-                _ = try? torrentManager.addMagnet(item.sourceURL, id: item.id)
+                _ = try? torrentManager.startMagnetMetadataPreview(item.sourceURL, id: item.id)
             }
         }
+    }
+
+    // MARK: - Background / App-Switch Checkpoint Flushing
+
+    public func flushActiveCheckpointsOnResign() {
+        BackgroundKeepAliveManager.shared.holdImmediateAssertionIfNeeded()
+        for job in activeBoostJobs.values {
+            Task { await job.flushCheckpoint() }
+        }
+        saveTorrentCheckpoints()
+        savePersistedItems()
     }
 
     // MARK: - Share Extension & URL Scheme Handoffs
@@ -73,42 +98,179 @@ public final class DownloadCoordinator: ObservableObject {
                let dir = SharedQueueHandoff.sharedTorrentsDirectory {
                 let fileURL = dir.appendingPathComponent(relPath)
                 if FileManager.default.fileExists(atPath: fileURL.path) {
-                    addTorrentFile(url: fileURL)
+                    beginTorrentFilePreview(url: fileURL)
                     try? FileManager.default.removeItem(at: fileURL)
                     continue
                 }
             }
-            addInput(entry.urlOrMagnet, expectedSHA256: nil, boostEnabled: entry.useBoost)
+            addInput(entry.urlOrMagnet, expectedSHA256: nil, boostEnabled: entry.useBoost, referrerURL: nil)
         }
     }
 
     public func handleIncomingURL(_ url: URL) {
         if url.scheme?.lowercased() == "magnet" {
-            addInput(url.absoluteString, expectedSHA256: nil, boostEnabled: AppSettings.shared.dualBoostByDefault)
+            beginMagnetPreview(url.absoluteString)
             return
         }
         if url.isFileURL && url.pathExtension.lowercased() == "torrent" {
-            addTorrentFile(url: url)
+            beginTorrentFilePreview(url: url)
             return
         }
         if url.scheme?.lowercased() == BoltConstants.urlScheme {
             if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
                let target = comps.queryItems?.first(where: { $0.name == "url" })?.value {
-                addInput(target, expectedSHA256: nil, boostEnabled: AppSettings.shared.dualBoostByDefault)
+                addInput(target, expectedSHA256: nil, boostEnabled: AppSettings.shared.dualBoostByDefault, referrerURL: nil)
             } else {
                 consumeSharedHandoffs()
             }
         }
     }
 
-    // MARK: - Adding Downloads
+    // MARK: - Pre-Download Torrent Inspection (Req #2)
 
-    public func addInput(_ rawInput: String, expectedSHA256: String?, boostEnabled: Bool) {
+    public func beginMagnetPreview(_ magnetURI: String) {
+        let id = UUID()
+        let fallbackName = extractDisplayName(fromMagnet: magnetURI) ?? "Magnet Transfer"
+        do {
+            let hash = try torrentManager.startMagnetMetadataPreview(magnetURI, id: id)
+            pendingTorrentPreview = PendingTorrentPreview(
+                id: id,
+                isMagnet: true,
+                sourceString: magnetURI,
+                copiedTorrentURL: nil,
+                infoHash: hash,
+                title: fallbackName,
+                totalBytes: 0,
+                isMetadataReady: false,
+                peersConnected: 0,
+                files: []
+            )
+            BackgroundKeepAliveManager.shared.updateDemand()
+        } catch {
+            bannerMessage = "Invalid magnet link: \(error.localizedDescription)"
+        }
+    }
+
+    public func beginTorrentFilePreview(url: URL) {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+
+        let id = UUID()
+        let copied = StoragePaths.torrentsDirectory.appendingPathComponent("\(id.uuidString).torrent")
+        do {
+            if FileManager.default.fileExists(atPath: copied.path) {
+                try FileManager.default.removeItem(at: copied)
+            }
+            try FileManager.default.copyItem(at: url, to: copied)
+            let preview = try torrentManager.inspectTorrentFile(at: copied)
+            let mapped = preview.files.map { fi in
+                TorrentFileEntry(id: fi.index, path: fi.path, size: fi.size, downloaded: 0, priority: 4)
+            }
+            pendingTorrentPreview = PendingTorrentPreview(
+                id: id,
+                isMagnet: false,
+                sourceString: url.lastPathComponent,
+                copiedTorrentURL: copied,
+                infoHash: preview.infoHash,
+                title: preview.name,
+                totalBytes: preview.totalBytes,
+                isMetadataReady: true,
+                peersConnected: 0,
+                files: mapped
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: copied)
+            bannerMessage = "Failed to inspect .torrent: \(error.localizedDescription)"
+        }
+    }
+
+    public func cancelTorrentPreview() {
+        guard let preview = pendingTorrentPreview else { return }
+        if preview.isMagnet && !preview.infoHash.isEmpty {
+            torrentManager.remove(infoHash: preview.infoHash, deleteFiles: true)
+        }
+        if let copied = preview.copiedTorrentURL {
+            try? FileManager.default.removeItem(at: copied)
+        }
+        pendingTorrentPreview = nil
+        BackgroundKeepAliveManager.shared.updateDemand()
+    }
+
+    public func confirmTorrentPreview(selectedIndices: [Int]) {
+        guard let preview = pendingTorrentPreview else { return }
+        pendingTorrentPreview = nil
+
+        let selectedTotal = preview.files
+            .filter { selectedIndices.contains($0.id) }
+            .reduce(Int64(0)) { $0 + $1.size }
+
+        var item = DownloadItem(
+            id: preview.id,
+            title: preview.title,
+            sourceURL: preview.sourceString,
+            kind: .torrent,
+            state: .downloading,
+            boostEnabled: false,
+            totalBytes: selectedTotal > 0 ? selectedTotal : preview.totalBytes
+        )
+
+        if preview.isMagnet {
+            torrentManager.confirmMagnetPreview(infoHash: preview.infoHash, selectedIndices: selectedIndices)
+            let updatedFiles = preview.files.map { f -> TorrentFileEntry in
+                var copy = f
+                copy.priority = selectedIndices.contains(f.id) ? 4 : 0
+                return copy
+            }
+            item.torrentStats = TorrentLiveStats(
+                infoHash: preview.infoHash,
+                peersConnected: preview.peersConnected,
+                stateString: "Downloading",
+                isMetadataReady: true,
+                files: updatedFiles
+            )
+            items.insert(item, at: 0)
+            savePersistedItems()
+        } else if let copied = preview.copiedTorrentURL {
+            do {
+                let hash = try torrentManager.addTorrentFile(at: copied, id: preview.id, selectedIndices: selectedIndices)
+                let updatedFiles = preview.files.map { f -> TorrentFileEntry in
+                    var copy = f
+                    copy.priority = selectedIndices.contains(f.id) ? 4 : 0
+                    return copy
+                }
+                item.torrentStats = TorrentLiveStats(
+                    infoHash: hash,
+                    stateString: "Checking",
+                    isMetadataReady: true,
+                    files: updatedFiles
+                )
+                items.insert(item, at: 0)
+                savePersistedItems()
+            } catch {
+                item.state = .failed
+                item.errorMessage = error.localizedDescription
+                items.insert(item, at: 0)
+                savePersistedItems()
+            }
+        }
+    }
+
+    // MARK: - Adding HTTP / Magnet Downloads
+
+    public func addInput(
+        _ rawInput: String,
+        expectedSHA256: String?,
+        boostEnabled: Bool,
+        customFilename: String? = nil,
+        knownSize: Int64 = 0,
+        supportsByteRanges: Bool = false,
+        referrerURL: String? = nil
+    ) {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
         if trimmed.lowercased().hasPrefix("magnet:") {
-            addMagnet(trimmed)
+            beginMagnetPreview(trimmed)
             return
         }
 
@@ -117,14 +279,19 @@ public final class DownloadCoordinator: ObservableObject {
             return
         }
 
-        let title = StoragePaths.sanitizedFilename(url.lastPathComponent, fallback: url.host ?? "download.bin")
+        let fallback = StoragePaths.sanitizedFilename(url.lastPathComponent, fallback: url.host ?? "download.bin")
+        let title = (customFilename?.isEmpty == false) ? StoragePaths.sanitizedFilename(customFilename!) : fallback
         let normalizedSHA = SHA256Verifier.normalize(expectedSHA256)
         let item = DownloadItem(
             title: title,
             sourceURL: trimmed,
+            referrerURL: referrerURL,
             kind: .httpBoost,
             state: .queued,
             boostEnabled: boostEnabled,
+            totalBytes: knownSize,
+            supportsByteRanges: supportsByteRanges,
+            partsTargetCount: AppSettings.shared.downloadPartsCount,
             expectedSHA256: normalizedSHA
         )
         items.insert(item, at: 0)
@@ -132,61 +299,32 @@ public final class DownloadCoordinator: ObservableObject {
         scheduleQueuedHTTPDownloads()
     }
 
-    public func addMagnet(_ magnetURI: String) {
-        var item = DownloadItem(
-            title: extractDisplayName(fromMagnet: magnetURI) ?? "Magnet Transfer",
-            sourceURL: magnetURI,
-            kind: .torrent,
-            state: .downloading,
-            boostEnabled: false
-        )
-        do {
-            let hash = try torrentManager.addMagnet(magnetURI, id: item.id)
-            item.torrentStats = TorrentLiveStats(infoHash: hash, stateString: "Fetching Metadata")
-            items.insert(item, at: 0)
-            savePersistedItems()
-        } catch {
-            item.state = .failed
-            item.errorMessage = error.localizedDescription
-            items.insert(item, at: 0)
-            savePersistedItems()
-        }
-    }
-
-    public func addTorrentFile(url: URL) {
-        let access = url.startAccessingSecurityScopedResource()
-        defer { if access { url.stopAccessingSecurityScopedResource() } }
-
-        var item = DownloadItem(
-            title: url.deletingPathExtension().lastPathComponent,
-            sourceURL: url.lastPathComponent,
-            kind: .torrent,
-            state: .downloading,
-            boostEnabled: false
-        )
-        do {
-            let copied = StoragePaths.torrentsDirectory.appendingPathComponent("\(item.id.uuidString).torrent")
-            if FileManager.default.fileExists(atPath: copied.path) {
-                try FileManager.default.removeItem(at: copied)
-            }
-            try FileManager.default.copyItem(at: url, to: copied)
-            let hash = try torrentManager.addTorrentFile(at: copied, id: item.id)
-            item.torrentStats = TorrentLiveStats(infoHash: hash, stateString: "Checking")
-            items.insert(item, at: 0)
-            savePersistedItems()
-        } catch {
-            item.state = .failed
-            item.errorMessage = error.localizedDescription
-            items.insert(item, at: 0)
-            savePersistedItems()
-        }
-    }
-
     private func extractDisplayName(fromMagnet magnet: String) -> String? {
         guard let comps = URLComponents(string: magnet),
               let dn = comps.queryItems?.first(where: { $0.name == "dn" })?.value,
               !dn.isEmpty else { return nil }
         return dn.removingPercentEncoding ?? dn
+    }
+
+    // MARK: - Expired Link Refresh via Built-in Browser (Req #10)
+
+    public func startBrowserLinkRefresh(for id: UUID) -> String? {
+        guard let item = items.first(where: { $0.id == id }) else { return nil }
+        refreshingLinkForItemID = id
+        let target = (item.referrerURL?.isEmpty == false) ? item.referrerURL! : item.sourceURL
+        requestedBrowserNavigationURL = target
+        return target
+    }
+
+    public func cancelBrowserLinkRefresh() {
+        refreshingLinkForItemID = nil
+    }
+
+    public func completeBrowserLinkRefresh(newURL: String, newReferrer: String?) {
+        guard let targetID = refreshingLinkForItemID else { return }
+        refreshingLinkForItemID = nil
+        updateExpiredLink(id: targetID, newURL: newURL, referrerURL: newReferrer)
+        bannerMessage = "Link refreshed! Resuming download from saved position."
     }
 
     // MARK: - HTTP Boost Scheduling & Control
@@ -215,6 +353,7 @@ public final class DownloadCoordinator: ObservableObject {
 
         items[index].state = .downloading
         items[index].errorMessage = nil
+        items[index].activeRunStartedAt = Date()
         items[index].updatedAt = Date()
         savePersistedItems()
 
@@ -224,8 +363,10 @@ public final class DownloadCoordinator: ObservableObject {
             url: url,
             suggestedTitle: item.title,
             boostEnabled: item.boostEnabled,
+            partsTargetCount: item.partsTargetCount > 0 ? item.partsTargetCount : settings.downloadPartsCount,
             wifiMaxStreams: settings.wifiParallelStreams,
-            cellularMaxStreams: settings.cellularParallelStreams
+            cellularMaxStreams: settings.cellularParallelStreams,
+            priorChunks: item.chunks
         )
         activeBoostJobs[item.id] = job
 
@@ -254,7 +395,9 @@ public final class DownloadCoordinator: ObservableObject {
 
     private func applyBoostProgress(_ snap: BoostProgressSnapshot, for id: UUID) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        items[idx].title = snap.suggestedTitle
+        if !snap.suggestedTitle.isEmpty {
+            items[idx].title = snap.suggestedTitle
+        }
         items[idx].totalBytes = snap.totalBytes
         items[idx].receivedBytes = snap.receivedBytes
         items[idx].wifiBytesPerSec = snap.wifiBytesPerSec
@@ -262,6 +405,8 @@ public final class DownloadCoordinator: ObservableObject {
         items[idx].activeWifiConnections = snap.activeWifiConnections
         items[idx].activeCellularConnections = snap.activeCellularConnections
         items[idx].supportsByteRanges = snap.supportsByteRanges
+        items[idx].eTag = snap.eTag
+        items[idx].lastModified = snap.lastModified
         items[idx].chunks = snap.chunks
         items[idx].updatedAt = Date()
     }
@@ -271,7 +416,13 @@ public final class DownloadCoordinator: ObservableObject {
         activeBoostTasks.removeValue(forKey: id)
 
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        let relPath = StoragePaths.uniqueVaultRelativePath(for: filename)
+        if let started = items[idx].activeRunStartedAt {
+            items[idx].accumulatedElapsedSeconds += max(0, Date().timeIntervalSince(started))
+            items[idx].activeRunStartedAt = nil
+        }
+
+        let finalTitle = items[idx].title.isEmpty ? filename : items[idx].title
+        let relPath = StoragePaths.uniqueVaultRelativePath(for: finalTitle)
         let destURL = StoragePaths.vaultURL(for: relPath)
 
         do {
@@ -280,7 +431,7 @@ public final class DownloadCoordinator: ObservableObject {
             }
             try FileManager.default.moveItem(at: stagedURL, to: destURL)
 
-            items[idx].title = filename
+            items[idx].title = finalTitle
             items[idx].localRelativePath = relPath
             items[idx].totalBytes = max(totalBytes, items[idx].receivedBytes)
             items[idx].receivedBytes = items[idx].totalBytes
@@ -313,10 +464,18 @@ public final class DownloadCoordinator: ObservableObject {
         }
     }
 
+    private func closeElapsedWindow(at idx: Int) {
+        if let started = items[idx].activeRunStartedAt {
+            items[idx].accumulatedElapsedSeconds += max(0, Date().timeIntervalSince(started))
+            items[idx].activeRunStartedAt = nil
+        }
+    }
+
     private func markPaused(id: UUID) {
         activeBoostJobs.removeValue(forKey: id)
         activeBoostTasks.removeValue(forKey: id)
         if let idx = items.firstIndex(where: { $0.id == id }) {
+            closeElapsedWindow(at: idx)
             items[idx].state = .paused
             items[idx].wifiBytesPerSec = 0
             items[idx].cellularBytesPerSec = 0
@@ -332,6 +491,7 @@ public final class DownloadCoordinator: ObservableObject {
         activeBoostJobs.removeValue(forKey: id)
         activeBoostTasks.removeValue(forKey: id)
         if let idx = items.firstIndex(where: { $0.id == id }) {
+            closeElapsedWindow(at: idx)
             items[idx].state = .failed
             items[idx].errorMessage = message
             items[idx].wifiBytesPerSec = 0
@@ -352,11 +512,13 @@ public final class DownloadCoordinator: ObservableObject {
             if let job = activeBoostJobs[id] {
                 Task { await job.cancel() }
             } else {
+                closeElapsedWindow(at: idx)
                 items[idx].state = .paused
                 savePersistedItems()
             }
         } else if let hash = items[idx].torrentStats?.infoHash {
             torrentManager.pause(infoHash: hash)
+            closeElapsedWindow(at: idx)
             items[idx].state = .paused
             items[idx].wifiBytesPerSec = 0
             savePersistedItems()
@@ -373,16 +535,20 @@ public final class DownloadCoordinator: ObservableObject {
         } else if let hash = items[idx].torrentStats?.infoHash {
             torrentManager.resume(infoHash: hash)
             items[idx].state = .downloading
+            items[idx].activeRunStartedAt = Date()
             savePersistedItems()
         }
     }
 
-    public func updateExpiredLink(id: UUID, newURL: String) {
+    public func updateExpiredLink(id: UUID, newURL: String, referrerURL: String? = nil) {
         let trimmed = newURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard URL(string: trimmed) != nil,
               let idx = items.firstIndex(where: { $0.id == id }),
               items[idx].kind == .httpBoost else { return }
         items[idx].sourceURL = trimmed
+        if let referrerURL, !referrerURL.isEmpty {
+            items[idx].referrerURL = referrerURL
+        }
         items[idx].errorMessage = nil
         items[idx].state = .queued
         savePersistedItems()
@@ -505,9 +671,30 @@ public final class DownloadCoordinator: ObservableObject {
         torrentManager.saveAllResumeData(hashes: hashes)
     }
 
-    // MARK: - Torrent Polling Merge
+    // MARK: - Torrent Polling Merge (Active + Pending Magnet Preview)
 
     private func applyTorrentStatuses(_ statuses: [BoltTorrentStatus]) {
+        // 1. Update live magnet preview metadata if waiting
+        if var preview = pendingTorrentPreview, preview.isMagnet {
+            if let match = statuses.first(where: { $0.infoHash == preview.infoHash }) {
+                preview.peersConnected = match.peers
+                if match.hasMetadata && !match.files.isEmpty {
+                    preview.isMetadataReady = true
+                    if !match.name.isEmpty && match.name != match.infoHash {
+                        preview.title = match.name
+                    }
+                    if preview.files.isEmpty {
+                        preview.files = match.files.map { fi in
+                            TorrentFileEntry(id: fi.index, path: fi.path, size: fi.size, downloaded: 0, priority: 4)
+                        }
+                        preview.totalBytes = match.files.reduce(Int64(0)) { $0 + $1.size }
+                    }
+                }
+                pendingTorrentPreview = preview
+            }
+        }
+
+        // 2. Update active torrent items
         var didChange = false
         for st in statuses {
             guard let idx = items.firstIndex(where: { $0.torrentStats?.infoHash == st.infoHash }) else { continue }
@@ -519,22 +706,37 @@ public final class DownloadCoordinator: ObservableObject {
             item.receivedBytes = st.downloadedBytes
             item.wifiBytesPerSec = st.downloadRate
             item.cellularBytesPerSec = 0
+            item.supportsByteRanges = true
 
             if st.paused {
+                if item.state == .downloading, let started = item.activeRunStartedAt {
+                    item.accumulatedElapsedSeconds += max(0, Date().timeIntervalSince(started))
+                    item.activeRunStartedAt = nil
+                }
                 item.state = .paused
             } else if st.finished {
+                if item.state == .downloading, let started = item.activeRunStartedAt {
+                    item.accumulatedElapsedSeconds += max(0, Date().timeIntervalSince(started))
+                    item.activeRunStartedAt = nil
+                }
                 item.state = .completed
-                if item.localRelativePath == nil, st.files.count == 1, let firstFile = st.files.first {
-                    let torrentFolder = StoragePaths.torrentsDirectory.appendingPathComponent(item.id.uuidString)
-                    let full = torrentFolder.appendingPathComponent(firstFile.path)
-                    if FileManager.default.fileExists(atPath: full.path) {
-                        let rel = StoragePaths.uniqueVaultRelativePath(for: full.lastPathComponent)
-                        let dest = StoragePaths.vaultURL(for: rel)
-                        try? FileManager.default.copyItem(at: full, to: dest)
-                        item.localRelativePath = rel
+                if item.localRelativePath == nil {
+                    let selectedFiles = st.files.filter { $0.priority > 0 }
+                    if selectedFiles.count == 1, let firstFile = selectedFiles.first {
+                        let torrentFolder = StoragePaths.torrentsDirectory.appendingPathComponent(item.id.uuidString)
+                        let full = torrentFolder.appendingPathComponent(firstFile.path)
+                        if FileManager.default.fileExists(atPath: full.path) {
+                            let rel = StoragePaths.uniqueVaultRelativePath(for: full.lastPathComponent)
+                            let dest = StoragePaths.vaultURL(for: rel)
+                            try? FileManager.default.copyItem(at: full, to: dest)
+                            item.localRelativePath = rel
+                        }
                     }
                 }
             } else {
+                if item.state != .downloading {
+                    item.activeRunStartedAt = Date()
+                }
                 item.state = .downloading
             }
 

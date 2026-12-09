@@ -10,6 +10,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) NSInteger priority;
 @end
 
+@interface BoltTorrentPreview : NSObject
+@property (nonatomic, copy) NSString *infoHash;
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, assign) int64_t totalBytes;
+@property (nonatomic, copy) NSArray<BoltTorrentFileInfo *> *files;
+@end
+
 @interface BoltTorrentStatus : NSObject
 @property (nonatomic, copy) NSString *infoHash;
 @property (nonatomic, copy) NSString *name;
@@ -30,16 +37,28 @@ NS_ASSUME_NONNULL_BEGIN
 @interface BoltTorrentBridge : NSObject
 
 - (instancetype)initWithSaveDirectory:(NSString *)saveDir resumeDirectory:(NSString *)resumeDir;
+
+- (nullable BoltTorrentPreview *)inspectTorrentFileAtPath:(NSString *)torrentPath
+                                                errorText:(NSString * _Nullable * _Nullable)errorText;
+
+- (nullable NSString *)addMagnetForMetadataPreview:(NSString *)magnetURI
+                                       saveSubpath:(NSString *)subpath
+                                         errorText:(NSString * _Nullable * _Nullable)errorText;
+
 - (nullable NSString *)addMagnetURI:(NSString *)magnetURI
                         saveSubpath:(NSString *)subpath
                           errorText:(NSString * _Nullable * _Nullable)errorText;
+
 - (nullable NSString *)addTorrentFileAtPath:(NSString *)torrentPath
                                 saveSubpath:(NSString *)subpath
+                            selectedIndices:(nullable NSArray<NSNumber *> *)selectedIndices
                                   errorText:(NSString * _Nullable * _Nullable)errorText;
+
 - (BOOL)restoreWithResumeData:(NSData *)resumeData
                   saveSubpath:(NSString *)subpath
                     errorText:(NSString * _Nullable * _Nullable)errorText;
 
+- (void)applySelectedFileIndices:(NSArray<NSNumber *> *)selectedIndices forHash:(NSString *)infoHash;
 - (void)pauseTorrentWithHash:(NSString *)infoHash;
 - (void)resumeTorrentWithHash:(NSString *)infoHash;
 - (void)removeTorrentWithHash:(NSString *)infoHash deleteFiles:(BOOL)deleteFiles;

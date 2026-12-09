@@ -33,12 +33,29 @@ struct SettingsView: View {
                         .padding(14)
                         .boltCard(tokens)
 
-                        // Dual-Radio Boost & Queue
+                        // Multi-Part & Boost
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("BOOST & CONCURRENCY")
+                            Text("MULTI-PART, BOOST & CONCURRENCY")
                                 .font(.caption.weight(.bold))
                                 .tracking(1.0)
                                 .foregroundStyle(tokens.textSecondary)
+
+                            Stepper(value: $settings.downloadPartsCount, in: 1...32) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack {
+                                        Text("File Split Parts")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(tokens.textPrimary)
+                                        Spacer()
+                                        Text("\(settings.downloadPartsCount) parts")
+                                            .font(tokens.telemetryFont(size: 14, weight: .bold))
+                                            .foregroundStyle(tokens.accent)
+                                    }
+                                    Text("Number of range parts per HTTP download (1–32)")
+                                        .font(.caption2)
+                                        .foregroundStyle(tokens.textSecondary)
+                                }
+                            }
 
                             Stepper(value: $settings.maxConcurrentDownloads, in: 1...5) {
                                 HStack {
@@ -63,7 +80,7 @@ struct SettingsView: View {
                                 .tint(tokens.accent)
                                 .foregroundStyle(tokens.textPrimary)
 
-                            Stepper(value: $settings.wifiParallelStreams, in: 1...6) {
+                            Stepper(value: $settings.wifiParallelStreams, in: 1...8) {
                                 HStack {
                                     Text("Wi-Fi Streams")
                                         .font(.subheadline)
@@ -126,7 +143,6 @@ struct SettingsView: View {
                         .padding(14)
                         .boltCard(tokens)
 
-                        // Build Badge
                         Text("Bolt Downloader v1.0.0 · Strict iOS 17.0+ · TrollStore Build")
                             .font(tokens.telemetryFont(size: 11, weight: .medium))
                             .foregroundStyle(tokens.textSecondary)

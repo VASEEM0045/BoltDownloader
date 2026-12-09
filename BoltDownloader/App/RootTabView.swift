@@ -32,7 +32,9 @@ struct RootTabView: View {
             Group {
                 switch selectedTab {
                 case .transfers:
-                    TransfersView()
+                    TransfersView(onOpenBrowserForRefresh: {
+                        selectedTab = .browser
+                    })
                 case .browser:
                     BrowserView(onTransferQueued: {
                         selectedTab = .transfers
@@ -107,5 +109,13 @@ struct RootTabView: View {
             }
         }
         .tint(tokens.accent)
+        .sheet(item: $coordinator.pendingTorrentPreview) { preview in
+            TorrentPreviewSheet(preview: preview)
+        }
+        .onChange(of: coordinator.refreshingLinkForItemID) { _, newID in
+            if newID != nil {
+                selectedTab = .browser
+            }
+        }
     }
 }

@@ -23,9 +23,10 @@ struct BoltDownloaderApp: App {
                     switch newPhase {
                     case .active:
                         coordinator.consumeSharedHandoffs()
-                    case .background:
-                        coordinator.saveTorrentCheckpoints()
-                    default:
+                        BackgroundKeepAliveManager.shared.updateDemand()
+                    case .inactive, .background:
+                        coordinator.flushActiveCheckpointsOnResign()
+                    @unknown default:
                         break
                     }
                 }

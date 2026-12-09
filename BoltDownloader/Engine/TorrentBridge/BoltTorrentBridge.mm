@@ -13,11 +13,14 @@
 
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
-#include <cstdio>
 
 @implementation BoltTorrentFileInfo
+@end
+
+@implementation BoltTorrentPreview
 @end
 
 @implementation BoltTorrentStatus
@@ -98,6 +101,64 @@ NSString *stateStringForStatus(const lt::torrent_status &st) {
     return self;
 }
 
+- (nullable BoltTorrentPreview *)inspectTorrentFileAtPath:(NSString *)torrentPath
+                                                errorText:(NSString * _Nullable * _Nullable)errorText {
+    lt::error_code ec;
+    auto ti = std::make_shared<lt::torrent_info>(torrentPath.UTF8String, ec);
+    if (ec || !ti) {
+        if (errorText) *errorText = ec ? [NSString stringWithUTF8String:ec.message().c_str()] : @"Invalid torrent file";
+        return nil;
+    }
+
+    BoltTorrentPreview *preview = [[BoltTorrentPreview alloc] init];
+    std::string hashStr = hexFromInfoHashes(ti->info_hashes());
+    preview.infoHash = [NSString stringWithUTF8String:hashStr.c_str()];
+    preview.name = ti->name().empty() ? preview.infoHash : [NSString stringWithUTF8String:ti->name().c_str()];
+    preview.totalBytes = ti->total_size();
+
+    NSMutableArray<BoltTorrentFileInfo *> *files = [NSMutableArray array];
+    const lt::file_storage &fs = ti->files();
+    int count = ti->num_files();
+    for (int i = 0; i < count; ++i) {
+        lt::file_index_t idx{i};
+        BoltTorrentFileInfo *fi = [[BoltTorrentFileInfo alloc] init];
+        fi.index = i;
+        std::string rel = fs.file_path(idx);
+        fi.path = [NSString stringWithUTF8String:rel.c_str()];
+        fi.size = fs.file_size(idx);
+        fi.downloaded = 0;
+        fi.priority = 4;
+        [files addObject:fi];
+    }
+    preview.files = files;
+    return preview;
+}
+
+- (nullable NSString *)addMagnetForMetadataPreview:(NSString *)magnetURI
+                                       saveSubpath:(NSString *)subpath
+                                         errorText:(NSString * _Nullable * _Nullable)errorText {
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (!_session) return nil;
+
+    lt::error_code ec;
+    lt::add_torrent_params params = lt::parse_magnet_uri(magnetURI.UTF8String, ec);
+    if (ec) {
+        if (errorText) *errorText = [NSString stringWithUTF8String:ec.message().c_str()];
+        return nil;
+    }
+
+    NSString *dest = [_baseSaveDir stringByAppendingPathComponent:subpath];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dest withIntermediateDirectories:YES attributes:nil error:nil];
+    params.save_path = dest.UTF8String;
+    params.flags &= ~lt::torrent_flags::paused;
+    params.flags |= lt::torrent_flags::auto_managed;
+    params.flags |= lt::torrent_flags::default_dont_download;
+
+    std::string hashStr = hexFromInfoHashes(params.info_hashes);
+    _session->async_add_torrent(std::move(params));
+    return [NSString stringWithUTF8String:hashStr.c_str()];
+}
+
 - (nullable NSString *)addMagnetURI:(NSString *)magnetURI
                         saveSubpath:(NSString *)subpath
                           errorText:(NSString * _Nullable * _Nullable)errorText {
@@ -124,6 +185,7 @@ NSString *stateStringForStatus(const lt::torrent_status &st) {
 
 - (nullable NSString *)addTorrentFileAtPath:(NSString *)torrentPath
                                 saveSubpath:(NSString *)subpath
+                            selectedIndices:(nullable NSArray<NSNumber *> *)selectedIndices
                                   errorText:(NSString * _Nullable * _Nullable)errorText {
     std::lock_guard<std::mutex> lock(_mutex);
     if (!_session) return nil;
@@ -142,6 +204,20 @@ NSString *stateStringForStatus(const lt::torrent_status &st) {
     params.save_path = dest.UTF8String;
     params.flags &= ~lt::torrent_flags::paused;
     params.flags |= lt::torrent_flags::auto_managed;
+
+    if (selectedIndices != nil) {
+        std::set<int> selectedSet;
+        for (NSNumber *num in selectedIndices) {
+            selectedSet.insert(num.intValue);
+        }
+        int totalFiles = ti->num_files();
+        params.file_priorities.resize(static_cast<size_t>(totalFiles), lt::dont_download);
+        for (int i = 0; i < totalFiles; ++i) {
+            if (selectedSet.count(i) > 0) {
+                params.file_priorities[static_cast<size_t>(i)] = lt::default_priority;
+            }
+        }
+    }
 
     std::string hashStr = hexFromInfoHashes(ti->info_hashes());
     _session->async_add_torrent(std::move(params));
@@ -177,6 +253,33 @@ NSString *stateStringForStatus(const lt::torrent_status &st) {
         if (cur == target) return h;
     }
     return lt::torrent_handle();
+}
+
+- (void)applySelectedFileIndices:(NSArray<NSNumber *> *)selectedIndices forHash:(NSString *)infoHash {
+    std::lock_guard<std::mutex> lock(_mutex);
+    auto h = [self findHandleForHash:infoHash];
+    if (!h.is_valid()) return;
+
+    std::set<int> selectedSet;
+    for (NSNumber *num in selectedIndices) {
+        selectedSet.insert(num.intValue);
+    }
+
+    if (auto ti = h.torrent_file()) {
+        int totalFiles = ti->num_files();
+        std::vector<lt::download_priority_t> priorities(static_cast<size_t>(totalFiles), lt::dont_download);
+        for (int i = 0; i < totalFiles; ++i) {
+            if (selectedSet.count(i) > 0) {
+                priorities[static_cast<size_t>(i)] = lt::default_priority;
+            }
+        }
+        h.prioritize_files(priorities);
+    }
+
+    h.unset_flags(lt::torrent_flags::default_dont_download);
+    h.unset_flags(lt::torrent_flags::paused);
+    h.set_flags(lt::torrent_flags::auto_managed);
+    h.resume();
 }
 
 - (void)pauseTorrentWithHash:(NSString *)infoHash {

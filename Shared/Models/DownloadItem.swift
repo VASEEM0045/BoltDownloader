@@ -57,7 +57,7 @@ public struct ChunkProgressRecord: Codable, Identifiable, Equatable {
     public var state: ChunkLaneState
 
     public var totalLength: Int64 { max(0, end - start + 1) }
-    public var isComplete: Bool { state == .completed || downloaded >= totalLength }
+    public var isComplete: Bool { state == .completed || (totalLength > 0 && downloaded >= totalLength) }
 
     public init(id: Int, start: Int64, end: Int64, downloaded: Int64 = 0, state: ChunkLaneState = .pending) {
         self.id = id
@@ -73,7 +73,7 @@ public struct TorrentFileEntry: Codable, Identifiable, Equatable {
     public let path: String
     public let size: Int64
     public var downloaded: Int64
-    public var priority: Int // 0 = skip, 1 = normal, 4 = high, 7 = top
+    public var priority: Int // 0 = skip, 1 = low, 4 = normal, 7 = high
 
     public var progress: Double {
         guard size > 0 else { return 0 }
@@ -127,6 +127,7 @@ public struct DownloadItem: Identifiable, Codable, Equatable {
     public let id: UUID
     public var title: String
     public var sourceURL: String
+    public var referrerURL: String?
     public var kind: DownloadKind
     public var state: DownloadState
     public var boostEnabled: Bool
@@ -148,6 +149,12 @@ public struct DownloadItem: Identifiable, Codable, Equatable {
     public var updatedAt: Date
 
     public var supportsByteRanges: Bool
+    public var eTag: String?
+    public var lastModified: String?
+    public var partsTargetCount: Int
+    public var accumulatedElapsedSeconds: TimeInterval
+    public var activeRunStartedAt: Date?
+
     public var chunks: [ChunkProgressRecord]
     public var torrentStats: TorrentLiveStats?
     public var resumeDataPath: String?
@@ -161,21 +168,40 @@ public struct DownloadItem: Identifiable, Codable, Equatable {
         return min(1.0, Double(receivedBytes) / Double(totalBytes))
     }
 
+    public func elapsedSeconds(at now: Date = Date()) -> TimeInterval {
+        var total = accumulatedElapsedSeconds
+        if state == .downloading, let started = activeRunStartedAt {
+            total += max(0, now.timeIntervalSince(started))
+        }
+        return total
+    }
+
+    public var estimatedRemainingSeconds: TimeInterval? {
+        guard state == .downloading, totalBytes > receivedBytes, combinedBytesPerSec > 100 else {
+            return nil
+        }
+        return Double(totalBytes - receivedBytes) / combinedBytesPerSec
+    }
+
     public init(
         id: UUID = UUID(),
         title: String,
         sourceURL: String,
+        referrerURL: String? = nil,
         kind: DownloadKind,
         state: DownloadState = .queued,
         boostEnabled: Bool = true,
         totalBytes: Int64 = 0,
         receivedBytes: Int64 = 0,
+        supportsByteRanges: Bool = false,
+        partsTargetCount: Int = 8,
         expectedSHA256: String? = nil,
         localRelativePath: String? = nil
     ) {
         self.id = id
         self.title = title
         self.sourceURL = sourceURL
+        self.referrerURL = referrerURL
         self.kind = kind
         self.state = state
         self.boostEnabled = boostEnabled
@@ -192,9 +218,58 @@ public struct DownloadItem: Identifiable, Codable, Equatable {
         self.errorMessage = nil
         self.createdAt = Date()
         self.updatedAt = Date()
-        self.supportsByteRanges = false
+        self.supportsByteRanges = supportsByteRanges
+        self.eTag = nil
+        self.lastModified = nil
+        self.partsTargetCount = partsTargetCount
+        self.accumulatedElapsedSeconds = 0
+        self.activeRunStartedAt = state == .downloading ? Date() : nil
         self.chunks = []
         self.torrentStats = kind == .torrent ? TorrentLiveStats() : nil
         self.resumeDataPath = nil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, sourceURL, referrerURL, kind, state, boostEnabled
+        case totalBytes, receivedBytes, wifiBytesPerSec, cellularBytesPerSec
+        case activeWifiConnections, activeCellularConnections
+        case expectedSHA256, sha256Status
+        case localRelativePath, exportedLocationName, errorMessage, createdAt, updatedAt
+        case supportsByteRanges, eTag, lastModified, partsTargetCount
+        case accumulatedElapsedSeconds, activeRunStartedAt
+        case chunks, torrentStats, resumeDataPath
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        sourceURL = try c.decode(String.self, forKey: .sourceURL)
+        referrerURL = try c.decodeIfPresent(String.self, forKey: .referrerURL)
+        kind = try c.decode(DownloadKind.self, forKey: .kind)
+        state = try c.decode(DownloadState.self, forKey: .state)
+        boostEnabled = try c.decode(Bool.self, forKey: .boostEnabled)
+        totalBytes = try c.decodeIfPresent(Int64.self, forKey: .totalBytes) ?? 0
+        receivedBytes = try c.decodeIfPresent(Int64.self, forKey: .receivedBytes) ?? 0
+        wifiBytesPerSec = try c.decodeIfPresent(Double.self, forKey: .wifiBytesPerSec) ?? 0
+        cellularBytesPerSec = try c.decodeIfPresent(Double.self, forKey: .cellularBytesPerSec) ?? 0
+        activeWifiConnections = try c.decodeIfPresent(Int.self, forKey: .activeWifiConnections) ?? 0
+        activeCellularConnections = try c.decodeIfPresent(Int.self, forKey: .activeCellularConnections) ?? 0
+        expectedSHA256 = try c.decodeIfPresent(String.self, forKey: .expectedSHA256)
+        sha256Status = try c.decodeIfPresent(SHA256Status.self, forKey: .sha256Status) ?? .none
+        localRelativePath = try c.decodeIfPresent(String.self, forKey: .localRelativePath)
+        exportedLocationName = try c.decodeIfPresent(String.self, forKey: .exportedLocationName)
+        errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        supportsByteRanges = try c.decodeIfPresent(Bool.self, forKey: .supportsByteRanges) ?? false
+        eTag = try c.decodeIfPresent(String.self, forKey: .eTag)
+        lastModified = try c.decodeIfPresent(String.self, forKey: .lastModified)
+        partsTargetCount = try c.decodeIfPresent(Int.self, forKey: .partsTargetCount) ?? 8
+        accumulatedElapsedSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .accumulatedElapsedSeconds) ?? 0
+        activeRunStartedAt = try c.decodeIfPresent(Date.self, forKey: .activeRunStartedAt)
+        chunks = try c.decodeIfPresent([ChunkProgressRecord].self, forKey: .chunks) ?? []
+        torrentStats = try c.decodeIfPresent(TorrentLiveStats.self, forKey: .torrentStats)
+        resumeDataPath = try c.decodeIfPresent(String.self, forKey: .resumeDataPath)
     }
 }

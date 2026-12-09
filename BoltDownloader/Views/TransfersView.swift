@@ -8,24 +8,91 @@ private enum TransferFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum TransferSortOption: String, CaseIterable, Identifiable {
+    case dateNewest = "Date (Newest)"
+    case dateOldest = "Date (Oldest)"
+    case nameAZ = "Name (A–Z)"
+    case nameZA = "Name (Z–A)"
+    case sizeLargest = "Size (Largest)"
+    case sizeSmallest = "Size (Smallest)"
+    var id: String { rawValue }
+}
+
+private enum TransferGrouping: String, CaseIterable, Identifiable {
+    case none = "No Grouping"
+    case fileType = "By Type"
+    case time = "By Time"
+    var id: String { rawValue }
+}
+
 struct TransfersView: View {
+    let onOpenBrowserForRefresh: () -> Void
+
     @EnvironmentObject private var themeManager: ThemeManager
     @EnvironmentObject private var coordinator: DownloadCoordinator
     @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var interfaceMonitor: InterfaceAvailabilityMonitor
 
     @State private var filter: TransferFilter = .all
+    @State private var sortOption: TransferSortOption = .dateNewest
+    @State private var grouping: TransferGrouping = .none
+    @State private var searchQuery: String = ""
     @State private var showingAddSheet = false
     @State private var selectedTorrentID: UUID?
     @State private var expiredLinkTarget: DownloadItem?
     @State private var expiredLinkInput: String = ""
 
-    private var filteredItems: [DownloadItem] {
-        switch filter {
-        case .all: return coordinator.items
-        case .active: return coordinator.items.filter { $0.state == .downloading || $0.state == .queued || $0.state == .verifying }
-        case .torrents: return coordinator.items.filter { $0.kind == .torrent }
-        case .completed: return coordinator.items.filter { $0.state == .completed }
+    private var filteredAndSortedItems: [DownloadItem] {
+        let base: [DownloadItem] = {
+            switch filter {
+            case .all: return coordinator.items
+            case .active: return coordinator.items.filter { $0.state == .downloading || $0.state == .queued || $0.state == .verifying }
+            case .torrents: return coordinator.items.filter { $0.kind == .torrent }
+            case .completed: return coordinator.items.filter { $0.state == .completed }
+            }
+        }()
+
+        let searched = searchQuery.isEmpty ? base : base.filter {
+            $0.title.localizedCaseInsensitiveContains(searchQuery) ||
+            $0.sourceURL.localizedCaseInsensitiveContains(searchQuery)
+        }
+
+        switch sortOption {
+        case .dateNewest: return searched.sorted { $0.createdAt > $1.createdAt }
+        case .dateOldest: return searched.sorted { $0.createdAt < $1.createdAt }
+        case .nameAZ: return searched.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        case .nameZA: return searched.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedDescending }
+        case .sizeLargest: return searched.sorted { $0.totalBytes > $1.totalBytes }
+        case .sizeSmallest: return searched.sorted { $0.totalBytes < $1.totalBytes }
+        }
+    }
+
+    private var groupedSections: [(title: String, items: [DownloadItem])] {
+        let list = filteredAndSortedItems
+        switch grouping {
+        case .none:
+            return list.isEmpty ? [] : [("", list)]
+        case .fileType:
+            var dict: [String: [DownloadItem]] = [:]
+            for item in list {
+                let key = FileTypeHelper.describe(filename: item.title, isTorrent: item.kind == .torrent).category.rawValue
+                dict[key, default: []].append(item)
+            }
+            return BoltFileCategory.allCases.compactMap { cat in
+                guard let items = dict[cat.rawValue], !items.isEmpty else { return nil }
+                return (cat.rawValue, items)
+            }
+        case .time:
+            let order = ["Today", "Yesterday", "This Week", "Earlier"]
+            var dict: [String: [DownloadItem]] = [:]
+            for item in list {
+                let bucket = FileTypeHelper.timeBucket(for: item.createdAt)
+                dict[bucket, default: []].append(item)
+            }
+            return order.compactMap { bucket in
+                guard let items = dict[bucket], !items.isEmpty else { return nil }
+                return (bucket, items)
+            }
         }
     }
 
@@ -47,20 +114,36 @@ struct TransfersView: View {
                 ScrollView {
                     VStack(spacing: 14) {
                         radioTelemetryHeader(tokens)
-                        filterStrip(tokens)
+                        filterAndSortBar(tokens)
 
-                        if filteredItems.isEmpty {
+                        if groupedSections.isEmpty {
                             emptyState(tokens)
                         } else {
-                            ForEach(filteredItems) { item in
-                                TransferCardView(
-                                    item: item,
-                                    onInspectTorrent: { selectedTorrentID = item.id },
-                                    onUpdateExpiredLink: {
-                                        expiredLinkTarget = item
-                                        expiredLinkInput = item.sourceURL
+                            ForEach(groupedSections, id: \.title) { section in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    if !section.title.isEmpty {
+                                        Text("\(section.title.uppercased()) (\(section.items.count))")
+                                            .font(.caption2.weight(.bold))
+                                            .tracking(0.8)
+                                            .foregroundStyle(tokens.textSecondary)
+                                            .padding(.horizontal, 4)
                                     }
-                                )
+
+                                    ForEach(section.items) { item in
+                                        TransferCardView(
+                                            item: item,
+                                            onInspectTorrent: { selectedTorrentID = item.id },
+                                            onUpdateExpiredLinkDirect: {
+                                                expiredLinkTarget = item
+                                                expiredLinkInput = item.sourceURL
+                                            },
+                                            onUpdateExpiredLinkBrowser: {
+                                                _ = coordinator.startBrowserLinkRefresh(for: item.id)
+                                                onOpenBrowserForRefresh()
+                                            }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -69,6 +152,7 @@ struct TransfersView: View {
                     .padding(.bottom, 24)
                 }
             }
+            .searchable(text: $searchQuery, prompt: "Filter downloads")
             .navigationTitle("Bolt Downloader")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -91,22 +175,29 @@ struct TransfersView: View {
             )) { wrapped in
                 TorrentDetailSheet(itemID: wrapped.id)
             }
-            .alert("Update Expired Link", isPresented: Binding(
+            .alert("Refresh Expired Link (Direct)", isPresented: Binding(
                 get: { expiredLinkTarget != nil },
                 set: { if !$0 { expiredLinkTarget = nil } }
             )) {
                 TextField("https://...", text: $expiredLinkInput)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                Button("Resume with New URL") {
+                Button("Resume from Saved Offset") {
                     if let target = expiredLinkTarget {
                         coordinator.updateExpiredLink(id: target.id, newURL: expiredLinkInput)
                     }
                     expiredLinkTarget = nil
                 }
+                if let target = expiredLinkTarget {
+                    Button("Open in Browser Instead") {
+                        _ = coordinator.startBrowserLinkRefresh(for: target.id)
+                        expiredLinkTarget = nil
+                        onOpenBrowserForRefresh()
+                    }
+                }
                 Button("Cancel", role: .cancel) { expiredLinkTarget = nil }
             } message: {
-                Text("Saved chunks on disk will be preserved.")
+                Text("Saved partial bytes and chunks will be preserved and resumed from where it stopped.")
             }
         }
     }
@@ -167,23 +258,59 @@ struct TransfersView: View {
         .boltCard(tokens, elevated: true)
     }
 
-    private func filterStrip(_ tokens: BoltThemeTokens) -> some View {
-        HStack(spacing: 8) {
-            ForEach(TransferFilter.allCases) { item in
-                let selected = filter == item
-                Button {
-                    filter = item
-                } label: {
-                    Text(item.rawValue)
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .frame(maxWidth: .infinity)
-                        .foregroundStyle(selected ? (tokens.isLight ? .white : .black) : tokens.textSecondary)
-                        .background(selected ? tokens.accent : tokens.surface)
-                        .clipShape(Capsule())
-                        .overlay(Capsule().strokeBorder(tokens.border, lineWidth: selected ? 0 : 1))
+    private func filterAndSortBar(_ tokens: BoltThemeTokens) -> some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                ForEach(TransferFilter.allCases) { item in
+                    let selected = filter == item
+                    Button {
+                        filter = item
+                    } label: {
+                        Text(item.rawValue)
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .frame(maxWidth: .infinity)
+                            .foregroundStyle(selected ? (tokens.isLight ? .white : .black) : tokens.textSecondary)
+                            .background(selected ? tokens.accent : tokens.surface)
+                            .clipShape(Capsule())
+                            .overlay(Capsule().strokeBorder(tokens.border, lineWidth: selected ? 0 : 1))
+                    }
                 }
+            }
+
+            HStack(spacing: 8) {
+                Menu {
+                    Picker("Sort", selection: $sortOption) {
+                        ForEach(TransferSortOption.allCases) { opt in
+                            Text(opt.rawValue).tag(opt)
+                        }
+                    }
+                } label: {
+                    Label(sortOption.rawValue, systemImage: "arrow.up.arrow.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(tokens.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .boltCard(tokens, elevated: true)
+                }
+
+                Menu {
+                    Picker("Group", selection: $grouping) {
+                        ForEach(TransferGrouping.allCases) { grp in
+                            Text(grp.rawValue).tag(grp)
+                        }
+                    }
+                } label: {
+                    Label(grouping.rawValue, systemImage: "square.grid.2x2")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(tokens.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .boltCard(tokens, elevated: true)
+                }
+
+                Spacer()
             }
         }
     }
@@ -226,7 +353,8 @@ private struct IdentifiableUUID: Identifiable {
 private struct TransferCardView: View {
     let item: DownloadItem
     let onInspectTorrent: () -> Void
-    let onUpdateExpiredLink: () -> Void
+    let onUpdateExpiredLinkDirect: () -> Void
+    let onUpdateExpiredLinkBrowser: () -> Void
 
     @EnvironmentObject private var themeManager: ThemeManager
     @EnvironmentObject private var coordinator: DownloadCoordinator
@@ -235,22 +363,35 @@ private struct TransferCardView: View {
 
     var body: some View {
         let tokens = themeManager.tokens
+        let fileDesc = FileTypeHelper.describe(filename: item.title, isTorrent: item.kind == .torrent)
+        let isResumable = (item.kind == .torrent) || item.supportsByteRanges
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
-                Image(systemName: item.kind == .torrent ? "point.3.connected.trianglepath.dotted" : (item.boostEnabled ? "bolt.fill" : "arrow.down.circle.fill"))
+                Image(systemName: fileDesc.systemImage)
                     .font(.title3)
-                    .foregroundStyle(item.kind == .torrent ? tokens.cellularAccent : tokens.accent)
-                    .frame(width: 28, height: 28)
+                    .foregroundStyle(fileDesc.tint)
+                    .frame(width: 34, height: 34)
+                    .background(fileDesc.tint.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(item.title)
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(tokens.textPrimary)
                         .lineLimit(2)
 
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         statusPill(tokens)
+
+                        Text("Resume: \(isResumable ? "Yes" : "No")")
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background((isResumable ? tokens.success : tokens.warning).opacity(0.16))
+                            .foregroundStyle(isResumable ? tokens.success : tokens.warning)
+                            .clipShape(Capsule())
+
                         if item.kind == .httpBoost && item.boostEnabled {
                             Text("BOOST")
                                 .font(.system(size: 9, weight: .black))
@@ -285,8 +426,11 @@ private struct TransferCardView: View {
                         }
                     }
                     if item.kind == .httpBoost && (item.state == .paused || item.state == .failed) {
-                        Button(action: onUpdateExpiredLink) {
-                            Label("Update Expired Link", systemImage: "link.badge.plus")
+                        Button(action: onUpdateExpiredLinkDirect) {
+                            Label("Refresh Link (Paste URL)", systemImage: "link.badge.plus")
+                        }
+                        Button(action: onUpdateExpiredLinkBrowser) {
+                            Label("Refresh Link in Browser", systemImage: "safari")
                         }
                     }
                     if item.kind == .torrent {
@@ -347,10 +491,47 @@ private struct TransferCardView: View {
                 }
             }
 
+            // Elapsed Time, ETA & Part Details (Req #5)
+            TimelineView(.periodic(from: .now, by: item.state == .downloading ? 1.0 : 60.0)) { context in
+                let elapsed = FileTypeHelper.formatDuration(item.elapsedSeconds(at: context.date))
+                let etaText: String = {
+                    if let eta = item.estimatedRemainingSeconds {
+                        return "ETA \(FileTypeHelper.formatDuration(eta))"
+                    }
+                    return item.state == .completed ? "Finished" : "ETA --:--"
+                }()
+                let partsInfo = item.kind == .httpBoost
+                    ? "\(max(1, item.chunks.count > 0 ? item.chunks.count : item.partsTargetCount)) parts · \(item.activeWifiConnections)W/\(item.activeCellularConnections)C"
+                    : "Torrent · \(item.torrentStats?.files.count ?? 0) files"
+
+                HStack(spacing: 8) {
+                    Label(elapsed, systemImage: "clock")
+                    Text("·")
+                    Text(etaText)
+                    Spacer()
+                    Text(partsInfo)
+                }
+                .font(tokens.telemetryFont(size: 10, weight: .medium))
+                .foregroundStyle(tokens.textSecondary)
+            }
+
             if let err = item.errorMessage {
-                Text(err)
-                    .font(.caption2)
-                    .foregroundStyle(tokens.danger)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(tokens.danger)
+                    if item.kind == .httpBoost {
+                        HStack(spacing: 8) {
+                            Button("Refresh Direct", action: onUpdateExpiredLinkDirect)
+                                .font(.caption2.weight(.bold))
+                                .buttonStyle(.bordered)
+                            Button("Refresh in Browser", action: onUpdateExpiredLinkBrowser)
+                                .font(.caption2.weight(.bold))
+                                .buttonStyle(.borderedProminent)
+                                .tint(tokens.accent)
+                        }
+                    }
+                }
             }
 
             if item.kind == .httpBoost && !item.chunks.isEmpty {

@@ -2,6 +2,23 @@ import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
+private enum VaultSortOption: String, CaseIterable, Identifiable {
+    case dateNewest = "Date (Newest)"
+    case dateOldest = "Date (Oldest)"
+    case nameAZ = "Name (A–Z)"
+    case nameZA = "Name (Z–A)"
+    case sizeLargest = "Size (Largest)"
+    case sizeSmallest = "Size (Smallest)"
+    var id: String { rawValue }
+}
+
+private enum VaultGrouping: String, CaseIterable, Identifiable {
+    case none = "No Grouping"
+    case fileType = "By Type"
+    case time = "By Time"
+    var id: String { rawValue }
+}
+
 struct VaultView: View {
     @EnvironmentObject private var themeManager: ThemeManager
     @EnvironmentObject private var coordinator: DownloadCoordinator
@@ -12,9 +29,52 @@ struct VaultView: View {
     @State private var expectedHashInput: String = ""
     @State private var pendingExportItemID: UUID?
     @State private var showingFolderPicker = false
+    @State private var sortOption: VaultSortOption = .dateNewest
+    @State private var grouping: VaultGrouping = .none
+    @State private var searchQuery: String = ""
 
     private var vaultItems: [DownloadItem] {
-        coordinator.items.filter { $0.state == .completed && $0.localRelativePath != nil }
+        let completed = coordinator.items.filter { $0.state == .completed && $0.localRelativePath != nil }
+        let searched = searchQuery.isEmpty ? completed : completed.filter {
+            $0.title.localizedCaseInsensitiveContains(searchQuery)
+        }
+        switch sortOption {
+        case .dateNewest: return searched.sorted { $0.updatedAt > $1.updatedAt }
+        case .dateOldest: return searched.sorted { $0.updatedAt < $1.updatedAt }
+        case .nameAZ: return searched.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        case .nameZA: return searched.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedDescending }
+        case .sizeLargest: return searched.sorted { $0.totalBytes > $1.totalBytes }
+        case .sizeSmallest: return searched.sorted { $0.totalBytes < $1.totalBytes }
+        }
+    }
+
+    private var groupedSections: [(title: String, items: [DownloadItem])] {
+        let list = vaultItems
+        switch grouping {
+        case .none:
+            return list.isEmpty ? [] : [("", list)]
+        case .fileType:
+            var dict: [String: [DownloadItem]] = [:]
+            for item in list {
+                let key = FileTypeHelper.describe(filename: item.title, isTorrent: item.kind == .torrent).category.rawValue
+                dict[key, default: []].append(item)
+            }
+            return BoltFileCategory.allCases.compactMap { cat in
+                guard let items = dict[cat.rawValue], !items.isEmpty else { return nil }
+                return (cat.rawValue, items)
+            }
+        case .time:
+            let order = ["Today", "Yesterday", "This Week", "Earlier"]
+            var dict: [String: [DownloadItem]] = [:]
+            for item in list {
+                let bucket = FileTypeHelper.timeBucket(for: item.updatedAt)
+                dict[bucket, default: []].append(item)
+            }
+            return order.compactMap { bucket in
+                guard let items = dict[bucket], !items.isEmpty else { return nil }
+                return (bucket, items)
+            }
+        }
     }
 
     var body: some View {
@@ -26,7 +86,41 @@ struct VaultView: View {
 
                 ScrollView {
                     VStack(spacing: 12) {
-                        if vaultItems.isEmpty {
+                        HStack(spacing: 8) {
+                            Menu {
+                                Picker("Sort", selection: $sortOption) {
+                                    ForEach(VaultSortOption.allCases) { opt in
+                                        Text(opt.rawValue).tag(opt)
+                                    }
+                                }
+                            } label: {
+                                Label(sortOption.rawValue, systemImage: "arrow.up.arrow.down")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(tokens.textPrimary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .boltCard(tokens, elevated: true)
+                            }
+
+                            Menu {
+                                Picker("Group", selection: $grouping) {
+                                    ForEach(VaultGrouping.allCases) { grp in
+                                        Text(grp.rawValue).tag(grp)
+                                    }
+                                }
+                            } label: {
+                                Label(grouping.rawValue, systemImage: "square.grid.2x2")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(tokens.textPrimary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .boltCard(tokens, elevated: true)
+                            }
+
+                            Spacer()
+                        }
+
+                        if groupedSections.isEmpty {
                             VStack(spacing: 10) {
                                 Image(systemName: "externaldrive.badge.checkmark")
                                     .font(.system(size: 38))
@@ -43,14 +137,26 @@ struct VaultView: View {
                             .padding(28)
                             .boltCard(tokens)
                         } else {
-                            ForEach(vaultItems) { item in
-                                vaultCard(item, tokens: tokens)
+                            ForEach(groupedSections, id: \.title) { section in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    if !section.title.isEmpty {
+                                        Text("\(section.title.uppercased()) (\(section.items.count))")
+                                            .font(.caption2.weight(.bold))
+                                            .tracking(0.8)
+                                            .foregroundStyle(tokens.textSecondary)
+                                            .padding(.horizontal, 4)
+                                    }
+                                    ForEach(section.items) { item in
+                                        vaultCard(item, tokens: tokens)
+                                    }
+                                }
                             }
                         }
                     }
                     .padding(16)
                 }
             }
+            .searchable(text: $searchQuery, prompt: "Search Vault files")
             .navigationTitle("APFS Vault & USB")
             .navigationBarTitleDisplayMode(.inline)
             .quickLookPreview($previewURL)
@@ -94,16 +200,24 @@ struct VaultView: View {
 
     private func vaultCard(_ item: DownloadItem, tokens: BoltThemeTokens) -> some View {
         let fileURL = item.localRelativePath.map { StoragePaths.vaultURL(for: $0) }
+        let desc = FileTypeHelper.describe(filename: item.title, isTorrent: item.kind == .torrent)
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: desc.systemImage)
+                    .font(.title3)
+                    .foregroundStyle(desc.tint)
+                    .frame(width: 34, height: 34)
+                    .background(desc.tint.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
                 VStack(alignment: .leading, spacing: 4) {
                     Text(item.title)
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(tokens.textPrimary)
                         .lineLimit(2)
 
-                    Text(ByteCountFormatter.string(fromByteCount: item.totalBytes, countStyle: .file))
+                    Text("\(desc.extLabel) · \(ByteCountFormatter.string(fromByteCount: item.totalBytes, countStyle: .file)) · \(item.updatedAt.formatted(date: .abbreviated, time: .shortened))")
                         .font(tokens.telemetryFont(size: 11, weight: .medium))
                         .foregroundStyle(tokens.textSecondary)
                 }

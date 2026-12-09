@@ -29,6 +29,8 @@ targets:
       - path: Resources/Assets.xcassets
       - path: Resources/adguard-rules.json
         buildPhase: resources
+      - path: Resources/silence.wav
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vntm.bolt

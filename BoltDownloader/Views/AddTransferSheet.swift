@@ -8,6 +8,7 @@ struct AddTransferSheet: View {
     @EnvironmentObject private var settings: AppSettings
 
     @State private var inputURL: String = ""
+    @State private var referrerURL: String = ""
     @State private var expectedSHA256: String = ""
     @State private var boostEnabled: Bool = true
     @State private var showingTorrentPicker = false
@@ -64,7 +65,7 @@ struct AddTransferSheet: View {
                             VStack(alignment: .leading, spacing: 12) {
                                 Toggle(isOn: $boostEnabled) {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Label("Dual-Radio Boost", systemImage: "antenna.radiowaves.left.and.right")
+                                        Label("Dual-Radio Boost (\(settings.downloadPartsCount) parts)", systemImage: "antenna.radiowaves.left.and.right")
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(tokens.textPrimary)
                                         Text("Bond Wi-Fi + Cellular range streams simultaneously")
@@ -75,6 +76,19 @@ struct AddTransferSheet: View {
                                 .tint(tokens.accent)
 
                                 Divider().overlay(tokens.border)
+
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("Referrer Page URL (Optional, for Expired Link Refresh)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(tokens.textSecondary)
+                                    TextField("https://source-page.example/...", text: $referrerURL)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        .font(tokens.telemetryFont(size: 11, weight: .regular))
+                                        .foregroundStyle(tokens.textPrimary)
+                                        .padding(10)
+                                        .boltCard(tokens, elevated: true)
+                                }
 
                                 VStack(alignment: .leading, spacing: 6) {
                                     Text("Expected SHA-256 (Optional)")
@@ -94,16 +108,18 @@ struct AddTransferSheet: View {
                         }
 
                         Button {
-                            coordinator.addInput(
-                                inputURL,
-                                expectedSHA256: expectedSHA256.isEmpty ? nil : expectedSHA256,
-                                boostEnabled: boostEnabled
-                            )
+                            let cleanInput = inputURL.trimmingCharacters(in: .whitespacesAndNewlines)
                             dismiss()
+                            coordinator.addInput(
+                                cleanInput,
+                                expectedSHA256: expectedSHA256.isEmpty ? nil : expectedSHA256,
+                                boostEnabled: boostEnabled,
+                                referrerURL: referrerURL.isEmpty ? nil : referrerURL
+                            )
                         } label: {
                             HStack {
                                 Image(systemName: "bolt.fill")
-                                Text("Start Transfer")
+                                Text(inputURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("magnet:") ? "Inspect Magnet Contents" : "Start Transfer")
                                     .fontWeight(.bold)
                             }
                             .frame(maxWidth: .infinity)
@@ -133,8 +149,8 @@ struct AddTransferSheet: View {
                 allowsMultipleSelection: false
             ) { result in
                 if case .success(let urls) = result, let first = urls.first {
-                    coordinator.addTorrentFile(url: first)
                     dismiss()
+                    coordinator.beginTorrentFilePreview(url: first)
                 }
             }
         }

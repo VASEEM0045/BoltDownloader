@@ -6,26 +6,131 @@ public final class InterfaceAvailabilityMonitor: ObservableObject {
 
     @Published public private(set) var wifiAvailable: Bool = false
     @Published public private(set) var cellularAvailable: Bool = false
+    @Published public private(set) var anyNetworkAvailable: Bool = false
 
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "com.vntm.bolt.pathmonitor")
 
     private init() {
         monitor.pathUpdateHandler = { [weak self] path in
-            let wifi = path.availableInterfaces.contains { $0.type == .wifi } && path.status == .satisfied
-            let cell = path.availableInterfaces.contains { $0.type == .cellular } && path.status == .satisfied
+            let satisfied = (path.status == .satisfied)
+            let wifi = satisfied && path.availableInterfaces.contains { $0.type == .wifi }
+            let cell = satisfied && path.availableInterfaces.contains { $0.type == .cellular }
             Task { @MainActor [weak self] in
                 self?.wifiAvailable = wifi
                 self?.cellularAvailable = cell
+                self?.anyNetworkAvailable = satisfied
             }
         }
         monitor.start(queue: queue)
     }
 }
 
+public struct RemoteFileProbeResult: Sendable {
+    public let resolvedURL: URL
+    public let filename: String
+    public let totalBytes: Int64
+    public let supportsByteRanges: Bool
+    public let mimeType: String?
+    public let eTag: String?
+    public let lastModified: String?
+
+    public static func inspect(url: URL) async throws -> RemoteFileProbeResult {
+        var req = URLRequest(url: url)
+        req.httpMethod = "HEAD"
+        req.timeoutInterval = 15
+
+        if let (_, response) = try? await URLSession.shared.data(for: req),
+           let http = response as? HTTPURLResponse,
+           (200..<400).contains(http.statusCode) {
+            let resolved = http.url ?? url
+            let len = http.expectedContentLength > 0 ? http.expectedContentLength : 0
+            let acceptRanges = (http.value(forHTTPHeaderField: "Accept-Ranges") ?? "").lowercased().contains("bytes")
+            let name = extractFilename(from: http, fallbackURL: resolved)
+            if len > 0 && acceptRanges {
+                return RemoteFileProbeResult(
+                    resolvedURL: resolved,
+                    filename: name,
+                    totalBytes: len,
+                    supportsByteRanges: true,
+                    mimeType: http.mimeType,
+                    eTag: http.value(forHTTPHeaderField: "ETag"),
+                    lastModified: http.value(forHTTPHeaderField: "Last-Modified")
+                )
+            }
+        }
+
+        // Byte-range 0-0 GET probe (verifies real 206 Partial Content support)
+        var rangeReq = URLRequest(url: url)
+        rangeReq.httpMethod = "GET"
+        rangeReq.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        rangeReq.timeoutInterval = 15
+
+        let (_, rResponse) = try await URLSession.shared.data(for: rangeReq)
+        guard let rHttp = rResponse as? HTTPURLResponse else {
+            throw BoostError.badHTTPStatus(-1)
+        }
+        guard (200..<300).contains(rHttp.statusCode) else {
+            throw BoostError.badHTTPStatus(rHttp.statusCode)
+        }
+        let resolved = rHttp.url ?? url
+        let name = extractFilename(from: rHttp, fallbackURL: resolved)
+        let eTag = rHttp.value(forHTTPHeaderField: "ETag")
+        let lastMod = rHttp.value(forHTTPHeaderField: "Last-Modified")
+
+        if rHttp.statusCode == 206,
+           let contentRange = rHttp.value(forHTTPHeaderField: "Content-Range"),
+           let totalStr = contentRange.split(separator: "/").last,
+           let total = Int64(totalStr) {
+            return RemoteFileProbeResult(
+                resolvedURL: resolved,
+                filename: name,
+                totalBytes: total,
+                supportsByteRanges: true,
+                mimeType: rHttp.mimeType,
+                eTag: eTag,
+                lastModified: lastMod
+            )
+        }
+
+        let acceptRanges = (rHttp.value(forHTTPHeaderField: "Accept-Ranges") ?? "").lowercased().contains("bytes")
+        let len = rHttp.expectedContentLength > 0 ? rHttp.expectedContentLength : 0
+        return RemoteFileProbeResult(
+            resolvedURL: resolved,
+            filename: name,
+            totalBytes: len,
+            supportsByteRanges: acceptRanges,
+            mimeType: rHttp.mimeType,
+            eTag: eTag,
+            lastModified: lastMod
+        )
+    }
+
+    public static func extractFilename(from http: HTTPURLResponse, fallbackURL: URL) -> String {
+        if let disp = http.value(forHTTPHeaderField: "Content-Disposition") {
+            let patterns = [#"filename\*=UTF-8''([^;\r\n]+)"#, #"filename="([^"]+)""#, #"filename=([^;\r\n]+)"#]
+            for pattern in patterns {
+                if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+                   let m = regex.firstMatch(in: disp, range: NSRange(disp.startIndex..., in: disp)),
+                   let r = Range(m.range(at: 1), in: disp) {
+                    let raw = String(disp[r]).removingPercentEncoding ?? String(disp[r])
+                    if !raw.isEmpty { return StoragePaths.sanitizedFilename(raw) }
+                }
+            }
+        }
+        if let suggested = http.suggestedFilename, !suggested.isEmpty, suggested != "Unknown" {
+            return StoragePaths.sanitizedFilename(suggested)
+        }
+        let last = fallbackURL.lastPathComponent
+        return last.isEmpty ? "download.bin" : StoragePaths.sanitizedFilename(last)
+    }
+}
+
 private struct BoostCheckpoint: Codable {
     let url: String
     let totalBytes: Int64
+    let eTag: String?
+    let lastModified: String?
     let boundarySignature: String?
     let chunks: [ChunkProgressRecord]
 }
@@ -56,6 +161,12 @@ private final class RandomAccessStagingFile {
         try handle.write(contentsOf: data)
     }
 
+    func synchronize() {
+        lock.lock()
+        defer { lock.unlock() }
+        try? handle.synchronize()
+    }
+
     func close() {
         lock.lock()
         defer { lock.unlock() }
@@ -72,6 +183,8 @@ public struct BoostProgressSnapshot: Sendable {
     public let activeWifiConnections: Int
     public let activeCellularConnections: Int
     public let supportsByteRanges: Bool
+    public let eTag: String?
+    public let lastModified: String?
     public let chunks: [ChunkProgressRecord]
     public let suggestedTitle: String
 }
@@ -98,31 +211,49 @@ public actor DualBoostJob {
     private let stagingFileURL: URL
     private let checkpointURL: URL
     private let boostEnabled: Bool
+    private let partsTargetCount: Int
     private let wifiMaxStreams: Int
     private let cellularMaxStreams: Int
 
     private var chunks: [ChunkProgressRecord] = []
     private var totalBytes: Int64 = 0
     private var supportsRanges: Bool = false
+    private var eTag: String?
+    private var lastModified: String?
     private var suggestedTitle: String
     private var isCancelled = false
 
     private var wifiWindowBytes: Int64 = 0
     private var cellWindowBytes: Int64 = 0
     private var lastSampleTime = Date()
+    private var lastCheckpointSaveTime = Date.distantPast
     private var wifiSpeed: Double = 0
     private var cellSpeed: Double = 0
     private var activeWifiCount = 0
     private var activeCellCount = 0
+    private var consecutiveTransientErrors = 0
 
     private lazy var wifiSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.allowsCellularAccess = !boostEnabled
-        cfg.allowsExpensiveNetworkAccess = !boostEnabled
+        cfg.allowsCellularAccess = false
+        cfg.allowsExpensiveNetworkAccess = false
         cfg.allowsConstrainedNetworkAccess = true
-        cfg.httpMaximumConnectionsPerHost = 8
-        cfg.timeoutIntervalForRequest = 20
-        cfg.timeoutIntervalForResource = 3600
+        cfg.waitsForConnectivity = true
+        cfg.httpMaximumConnectionsPerHost = 10
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 7200
+        return URLSession(configuration: cfg)
+    }()
+
+    private lazy var resilientSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.allowsCellularAccess = true
+        cfg.allowsExpensiveNetworkAccess = true
+        cfg.allowsConstrainedNetworkAccess = true
+        cfg.waitsForConnectivity = true
+        cfg.httpMaximumConnectionsPerHost = 10
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 7200
         return URLSession(configuration: cfg)
     }()
 
@@ -131,23 +262,32 @@ public actor DualBoostJob {
         url: URL,
         suggestedTitle: String,
         boostEnabled: Bool,
+        partsTargetCount: Int,
         wifiMaxStreams: Int,
-        cellularMaxStreams: Int
+        cellularMaxStreams: Int,
+        priorChunks: [ChunkProgressRecord] = []
     ) {
         self.id = id
         self.currentURL = url
         self.suggestedTitle = suggestedTitle
         self.boostEnabled = boostEnabled
+        self.partsTargetCount = max(1, min(32, partsTargetCount))
         self.wifiMaxStreams = wifiMaxStreams
         self.cellularMaxStreams = cellularMaxStreams
+        self.chunks = priorChunks
         self.stagingFileURL = StoragePaths.stagingDirectory.appendingPathComponent("\(id.uuidString).boltpart")
         self.checkpointURL = StoragePaths.stagingDirectory.appendingPathComponent("\(id.uuidString).boltmeta")
     }
 
+    public func flushCheckpoint() {
+        saveCheckpoint(force: true)
+    }
+
     public func cancel() {
         isCancelled = true
+        saveCheckpoint(force: true)
         wifiSession.invalidateAndCancel()
-        saveCheckpoint()
+        resilientSession.invalidateAndCancel()
     }
 
     public func run(
@@ -155,15 +295,17 @@ public actor DualBoostJob {
     ) async throws -> (stagedURL: URL, finalFilename: String, totalBytes: Int64) {
         isCancelled = false
 
-        let probe = try await probeServer(url: currentURL)
+        let probe = try await probeWithRetry(url: currentURL)
         self.currentURL = probe.resolvedURL
         self.totalBytes = probe.totalBytes
-        self.supportsRanges = probe.supportsRanges
+        self.supportsRanges = probe.supportsByteRanges
+        self.eTag = probe.eTag
+        self.lastModified = probe.lastModified
         if !probe.filename.isEmpty {
             self.suggestedTitle = probe.filename
         }
 
-        if probe.supportsRanges && probe.totalBytes > 512_000 {
+        if probe.supportsByteRanges && probe.totalBytes > 65_536 {
             try await runMultiPathRangeDownload(onProgress: onProgress)
         } else {
             try await runSingleStreamDownload(onProgress: onProgress)
@@ -173,75 +315,20 @@ public actor DualBoostJob {
         return (stagingFileURL, suggestedTitle, totalBytes)
     }
 
-    // MARK: - Probe
-
-    private struct ProbeResult {
-        let resolvedURL: URL
-        let totalBytes: Int64
-        let supportsRanges: Bool
-        let filename: String
-    }
-
-    private func probeServer(url: URL) async throws -> ProbeResult {
-        var req = URLRequest(url: url)
-        req.httpMethod = "HEAD"
-        req.timeoutInterval = 15
-
-        let (_, response) = try await URLSession.shared.data(for: req)
-        if let http = response as? HTTPURLResponse, (200..<400).contains(http.statusCode) {
-            let resolved = http.url ?? url
-            let len = http.expectedContentLength > 0 ? http.expectedContentLength : 0
-            let acceptRanges = (http.value(forHTTPHeaderField: "Accept-Ranges") ?? "").lowercased().contains("bytes")
-            let name = Self.extractFilename(from: http, fallbackURL: resolved)
-            if len > 0 {
-                return ProbeResult(resolvedURL: resolved, totalBytes: len, supportsRanges: acceptRanges, filename: name)
-            }
-        }
-
-        // Fallback byte-range 0-0 GET probe (many CDNs disable HEAD)
-        var rangeReq = URLRequest(url: url)
-        rangeReq.httpMethod = "GET"
-        rangeReq.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        rangeReq.timeoutInterval = 15
-
-        let (_, rResponse) = try await URLSession.shared.data(for: rangeReq)
-        guard let rHttp = rResponse as? HTTPURLResponse else {
-            throw BoostError.badHTTPStatus(-1)
-        }
-        guard (200..<300).contains(rHttp.statusCode) else {
-            throw BoostError.badHTTPStatus(rHttp.statusCode)
-        }
-        let resolved = rHttp.url ?? url
-        let name = Self.extractFilename(from: rHttp, fallbackURL: resolved)
-
-        if rHttp.statusCode == 206,
-           let contentRange = rHttp.value(forHTTPHeaderField: "Content-Range"),
-           let totalStr = contentRange.split(separator: "/").last,
-           let total = Int64(totalStr) {
-            return ProbeResult(resolvedURL: resolved, totalBytes: total, supportsRanges: true, filename: name)
-        }
-
-        let len = rHttp.expectedContentLength > 0 ? rHttp.expectedContentLength : 0
-        return ProbeResult(resolvedURL: resolved, totalBytes: len, supportsRanges: false, filename: name)
-    }
-
-    private static func extractFilename(from http: HTTPURLResponse, fallbackURL: URL) -> String {
-        if let disp = http.value(forHTTPHeaderField: "Content-Disposition") {
-            let patterns = [#"filename\*=UTF-8''([^;\r\n]+)"#, #"filename="([^"]+)""#, #"filename=([^;\r\n]+)"#]
-            for pattern in patterns {
-                if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-                   let m = regex.firstMatch(in: disp, range: NSRange(disp.startIndex..., in: disp)),
-                   let r = Range(m.range(at: 1), in: disp) {
-                    let raw = String(disp[r]).removingPercentEncoding ?? String(disp[r])
-                    if !raw.isEmpty { return StoragePaths.sanitizedFilename(raw) }
+    private func probeWithRetry(url: URL) async throws -> RemoteFileProbeResult {
+        var attempts = 0
+        while true {
+            if isCancelled { throw BoostError.cancelled }
+            do {
+                return try await RemoteFileProbeResult.inspect(url: url)
+            } catch {
+                attempts += 1
+                if !Self.isTransientNetworkError(error) || attempts >= 6 {
+                    throw error
                 }
+                await waitForConnectivityOrBackoff(attempt: attempts)
             }
         }
-        if let suggested = http.suggestedFilename, !suggested.isEmpty, suggested != "Unknown" {
-            return StoragePaths.sanitizedFilename(suggested)
-        }
-        let last = fallbackURL.lastPathComponent
-        return last.isEmpty ? "download.bin" : StoragePaths.sanitizedFilename(last)
     }
 
     // MARK: - Multi-Path Dual-Radio Scheduler
@@ -251,38 +338,47 @@ public actor DualBoostJob {
     ) async throws {
         restoreOrBuildChunks()
         let writer = try RandomAccessStagingFile(url: stagingFileURL, preallocateBytes: totalBytes)
-        defer { writer.close() }
+        defer {
+            saveCheckpoint(force: true)
+            writer.close()
+        }
+
+        await emitProgress(to: onProgress)
 
         let telemetryTask = Task {
             while !Task.isCancelled && !isCancelled {
                 try? await Task.sleep(nanoseconds: 350_000_000)
                 await emitProgress(to: onProgress)
+                await saveCheckpoint(force: false)
             }
         }
         defer { telemetryTask.cancel() }
 
-        let cellAvail = await MainActor.run { InterfaceAvailabilityMonitor.shared.cellularAvailable }
+        let (wifiAvail, cellAvail) = await MainActor.run {
+            (InterfaceAvailabilityMonitor.shared.wifiAvailable, InterfaceAvailabilityMonitor.shared.cellularAvailable)
+        }
         let scheme = currentURL.scheme?.lowercased()
-        let useCell = boostEnabled && cellAvail && (scheme == "https" || scheme == "http")
-        let wifiWorkers = max(1, wifiMaxStreams)
-        let cellWorkers = useCell ? max(1, cellularMaxStreams) : 0
+        let canUseRawCell = boostEnabled && wifiAvail && cellAvail && (scheme == "https" || scheme == "http")
+        let partCap = max(1, chunks.filter { !$0.isComplete }.count)
+        let primaryWorkers = min(partCap, max(1, wifiMaxStreams))
+        let cellWorkers = canUseRawCell ? min(partCap, max(1, cellularMaxStreams)) : 0
 
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for _ in 0..<wifiWorkers {
+            for _ in 0..<primaryWorkers {
                 group.addTask {
-                    try await self.workerLoop(lane: .wifiActive, writer: writer)
+                    try await self.workerLoop(lane: .wifiActive, preferStrictWifi: canUseRawCell, writer: writer)
                 }
             }
             for _ in 0..<cellWorkers {
                 group.addTask {
-                    try await self.workerLoop(lane: .cellularActive, writer: writer)
+                    try await self.workerLoop(lane: .cellularActive, preferStrictWifi: true, writer: writer)
                 }
             }
             try await group.waitForAll()
         }
 
         if isCancelled {
-            saveCheckpoint()
+            saveCheckpoint(force: true)
             throw BoostError.cancelled
         }
 
@@ -290,41 +386,73 @@ public actor DualBoostJob {
     }
 
     private func restoreOrBuildChunks() {
-        if let data = try? Data(contentsOf: checkpointURL),
+        let fileExists = FileManager.default.fileExists(atPath: stagingFileURL.path)
+
+        // 1. Prefer .boltmeta file on disk
+        if fileExists,
+           let data = try? Data(contentsOf: checkpointURL),
            let ck = try? JSONDecoder().decode(BoostCheckpoint.self, from: data),
            ck.totalBytes == totalBytes,
-           FileManager.default.fileExists(atPath: stagingFileURL.path),
-           (ck.boundarySignature == nil || ck.boundarySignature == SHA256Verifier.computeBoundarySignature(for: stagingFileURL)) {
-            self.chunks = ck.chunks.map { rec in
-                var mutable = rec
-                if !mutable.isComplete {
-                    mutable.state = .pending
-                    mutable.downloaded = 0
-                }
-                return mutable
-            }
-            return
+           metadataMatches(savedETag: ck.eTag, savedLastMod: ck.lastModified) {
+            self.chunks = sanitizeRestoredChunks(ck.chunks)
+            if !self.chunks.isEmpty { return }
         }
 
-        let targetCount: Int64 = 64
-        let rawChunk = max(512 * 1024, (totalBytes + targetCount - 1) / targetCount)
-        let alignedChunk = ((rawChunk + 65_535) / 65_536) * 65_536
+        // 2. Fallback to chunks persisted in DownloadItem (if .boltmeta wasn't flushed before termination)
+        if fileExists && !chunks.isEmpty {
+            let sumTotal = chunks.reduce(Int64(0)) { $0 + $1.totalLength }
+            if sumTotal == totalBytes {
+                self.chunks = sanitizeRestoredChunks(chunks)
+                return
+            }
+        }
+
+        // 3. Build fresh chunks honoring user's Settings -> downloadPartsCount (1...32)
+        let desiredParts = Int64(max(1, min(32, partsTargetCount)))
+        let rawChunk = max(65_536, (totalBytes + desiredParts - 1) / desiredParts)
+        let alignedChunk = desiredParts == 1 ? totalBytes : (((rawChunk + 4095) / 4096) * 4096)
+
         var built: [ChunkProgressRecord] = []
         var offset: Int64 = 0
         var idx = 0
         while offset < totalBytes {
-            let end = min(totalBytes - 1, offset + alignedChunk - 1)
+            let end = (idx == Int(desiredParts) - 1) ? (totalBytes - 1) : min(totalBytes - 1, offset + alignedChunk - 1)
             built.append(ChunkProgressRecord(id: idx, start: offset, end: end))
             offset = end + 1
             idx += 1
         }
         self.chunks = built
+        saveCheckpoint(force: true)
+    }
+
+    private func metadataMatches(savedETag: String?, savedLastMod: String?) -> Bool {
+        if let savedETag, let currentETag = eTag, !savedETag.isEmpty, !currentETag.isEmpty {
+            return savedETag == currentETag
+        }
+        if let savedLastMod, let currentLastMod = lastModified, !savedLastMod.isEmpty, !currentLastMod.isEmpty {
+            return savedLastMod == currentLastMod
+        }
+        return true
+    }
+
+    private func sanitizeRestoredChunks(_ source: [ChunkProgressRecord]) -> [ChunkProgressRecord] {
+        source.map { rec in
+            var copy = rec
+            if copy.isComplete {
+                copy.downloaded = copy.totalLength
+                copy.state = .completed
+            } else {
+                // Keep exact partial downloaded bytes up to totalLength - 1!
+                copy.downloaded = max(0, min(copy.totalLength - 1, copy.downloaded))
+                copy.state = .pending
+            }
+            return copy
+        }
     }
 
     private func nextPendingChunkIndex(for lane: ChunkLaneState) -> Int? {
-        if let idx = chunks.firstIndex(where: { $0.state == .pending }) {
+        if let idx = chunks.firstIndex(where: { $0.state == .pending && !$0.isComplete }) {
             chunks[idx].state = lane
-            chunks[idx].downloaded = 0
             return idx
         }
         return nil
@@ -332,76 +460,112 @@ public actor DualBoostJob {
 
     private func markChunkProgress(index: Int, deltaBytes: Int64, lane: ChunkLaneState) {
         guard chunks.indices.contains(index) else { return }
-        chunks[index].downloaded += deltaBytes
+        chunks[index].downloaded = min(chunks[index].totalLength, chunks[index].downloaded + deltaBytes)
         if lane == .wifiActive {
             wifiWindowBytes += deltaBytes
         } else {
             cellWindowBytes += deltaBytes
         }
+        consecutiveTransientErrors = 0
     }
 
     private func finishChunk(index: Int) {
         guard chunks.indices.contains(index) else { return }
         chunks[index].downloaded = chunks[index].totalLength
         chunks[index].state = .completed
-        saveCheckpoint()
+        saveCheckpoint(force: true)
     }
 
-    private func requeueChunk(index: Int) {
+    private func requeueChunkKeepingProgress(index: Int) {
         guard chunks.indices.contains(index) else { return }
-        chunks[index].downloaded = 0
-        chunks[index].state = .pending
+        if chunks[index].isComplete {
+            chunks[index].state = .completed
+        } else {
+            chunks[index].state = .pending
+        }
+        saveCheckpoint(force: true)
     }
 
-    private func workerLoop(lane: ChunkLaneState, writer: RandomAccessStagingFile) async throws {
+    private func workerLoop(lane: ChunkLaneState, preferStrictWifi: Bool, writer: RandomAccessStagingFile) async throws {
         while !isCancelled {
             guard let idx = nextPendingChunkIndex(for: lane) else {
                 return
             }
             let chunk = chunks[idx]
+            let startOffset = chunk.start + chunk.downloaded
+            if startOffset > chunk.end {
+                finishChunk(index: idx)
+                continue
+            }
+
             if lane == .wifiActive { activeWifiCount += 1 } else { activeCellCount += 1 }
 
             do {
                 if lane == .wifiActive {
-                    try await fetchChunkViaURLSession(chunk: chunk, writer: writer) { delta in
+                    let wifiUp = await MainActor.run { InterfaceAvailabilityMonitor.shared.wifiAvailable }
+                    let useWifiOnlySession = preferStrictWifi && wifiUp && consecutiveTransientErrors == 0
+                    let sessionToUse = useWifiOnlySession ? wifiSession : resilientSession
+
+                    try await fetchChunkViaURLSession(
+                        session: sessionToUse,
+                        rangeStart: startOffset,
+                        rangeEnd: chunk.end,
+                        writer: writer
+                    ) { delta in
                         await self.markChunkProgress(index: idx, deltaBytes: delta, lane: .wifiActive)
                     }
                 } else {
-                    try await fetchChunkViaCellularNWConnection(chunk: chunk, writer: writer) { delta in
+                    try await fetchChunkViaCellularNWConnection(
+                        chunkID: chunk.id,
+                        rangeStart: startOffset,
+                        rangeEnd: chunk.end,
+                        writer: writer
+                    ) { delta in
                         await self.markChunkProgress(index: idx, deltaBytes: delta, lane: .cellularActive)
                     }
                 }
+
+                if lane == .wifiActive { activeWifiCount = max(0, activeWifiCount - 1) } else { activeCellCount = max(0, activeCellCount - 1) }
                 finishChunk(index: idx)
             } catch {
-                requeueChunk(index: idx)
                 if lane == .wifiActive { activeWifiCount = max(0, activeWifiCount - 1) } else { activeCellCount = max(0, activeCellCount - 1) }
+                requeueChunkKeepingProgress(index: idx)
+
                 if isCancelled { throw BoostError.cancelled }
+
                 if lane == .cellularActive {
-                    // Yield cellular worker if cellular fails/redirects so Wi-Fi finishes cleanly
+                    // If cellular socket dropped on app-switch or unsupported HTTP/1.1, yield cleanly so resilient URLSession completes it
                     return
                 }
+
+                if Self.isTransientNetworkError(error) && consecutiveTransientErrors < 10 {
+                    consecutiveTransientErrors += 1
+                    await waitForConnectivityOrBackoff(attempt: consecutiveTransientErrors)
+                    continue
+                }
+
                 throw error
             }
-
-            if lane == .wifiActive { activeWifiCount = max(0, activeWifiCount - 1) } else { activeCellCount = max(0, activeCellCount - 1) }
         }
     }
 
     private func fetchChunkViaURLSession(
-        chunk: ChunkProgressRecord,
+        session: URLSession,
+        rangeStart: Int64,
+        rangeEnd: Int64,
         writer: RandomAccessStagingFile,
         onBytes: @escaping @Sendable (Int64) async -> Void
     ) async throws {
         var req = URLRequest(url: currentURL)
-        req.setValue("bytes=\(chunk.start)-\(chunk.end)", forHTTPHeaderField: "Range")
-        let (bytes, response) = try await wifiSession.bytes(for: req)
+        req.setValue("bytes=\(rangeStart)-\(rangeEnd)", forHTTPHeaderField: "Range")
+        let (bytes, response) = try await session.bytes(for: req)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw BoostError.badHTTPStatus(http.statusCode)
         }
 
         var buffer = Data()
         buffer.reserveCapacity(65_536)
-        var writeOffset = chunk.start
+        var writeOffset = rangeStart
 
         for try await byte in bytes {
             if isCancelled { throw BoostError.cancelled }
@@ -420,7 +584,9 @@ public actor DualBoostJob {
     }
 
     private func fetchChunkViaCellularNWConnection(
-        chunk: ChunkProgressRecord,
+        chunkID: Int,
+        rangeStart: Int64,
+        rangeEnd: Int64,
         writer: RandomAccessStagingFile,
         onBytes: @escaping @Sendable (Int64) async -> Void
     ) async throws {
@@ -431,8 +597,7 @@ public actor DualBoostJob {
 
         let params: NWParameters
         if isHTTPS {
-            let tls = NWProtocolTLS.Options()
-            params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+            params = NWParameters(tls: NWProtocolTLS.Options(), tcp: NWProtocolTCP.Options())
         } else {
             params = NWParameters.tcp
         }
@@ -440,7 +605,7 @@ public actor DualBoostJob {
         params.prohibitExpensivePaths = false
 
         let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
-        let queue = DispatchQueue(label: "com.vntm.bolt.cell.\(chunk.id)")
+        let queue = DispatchQueue(label: "com.vntm.bolt.cell.\(chunkID)")
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             var resumed = false
@@ -473,7 +638,7 @@ public actor DualBoostJob {
         let requestText =
             "GET \(pathWithQuery) HTTP/1.1\r\n" +
             "Host: \(hostHeader)\r\n" +
-            "Range: bytes=\(chunk.start)-\(chunk.end)\r\n" +
+            "Range: bytes=\(rangeStart)-\(rangeEnd)\r\n" +
             "User-Agent: BoltDownloader/1.0\r\n" +
             "Accept: */*\r\n" +
             "Connection: close\r\n\r\n"
@@ -486,8 +651,8 @@ public actor DualBoostJob {
 
         var headerBuffer = Data()
         var parsedHeader = false
-        var writeOffset = chunk.start
-        var remainingExpected = chunk.totalLength
+        var writeOffset = rangeStart
+        var remainingExpected = max(0, rangeEnd - rangeStart + 1)
 
         while remainingExpected > 0 && !isCancelled {
             let (chunkData, isEOF) = try await receiveChunk(on: connection)
@@ -538,7 +703,7 @@ public actor DualBoostJob {
         }
     }
 
-    // MARK: - Single-Stream Fallback (Servers without Accept-Ranges)
+    // MARK: - Single-Stream Fallback (Resumable: No)
 
     private func runSingleStreamDownload(
         onProgress: @escaping @Sendable (BoostProgressSnapshot) async -> Void
@@ -546,55 +711,110 @@ public actor DualBoostJob {
         let writer = try RandomAccessStagingFile(url: stagingFileURL, preallocateBytes: totalBytes)
         defer { writer.close() }
 
-        let req = URLRequest(url: currentURL)
-        let (bytes, response) = try await wifiSession.bytes(for: req)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw BoostError.badHTTPStatus(http.statusCode)
-        }
-        if totalBytes <= 0, response.expectedContentLength > 0 {
-            totalBytes = response.expectedContentLength
-        }
-
-        activeWifiCount = 1
-        defer { activeWifiCount = 0 }
-
-        var buffer = Data()
-        buffer.reserveCapacity(65_536)
-        var offset: Int64 = 0
-
-        for try await byte in bytes {
-            if isCancelled { throw BoostError.cancelled }
-            buffer.append(byte)
-            if buffer.count >= 65_536 {
-                try writer.write(buffer, at: offset)
-                offset += Int64(buffer.count)
-                wifiWindowBytes += Int64(buffer.count)
-                buffer.removeAll(keepingCapacity: true)
-                let now = Date()
-                if now.timeIntervalSince(lastSampleTime) >= 0.35 {
-                    let dt = max(0.1, now.timeIntervalSince(lastSampleTime))
-                    wifiSpeed = Double(wifiWindowBytes) / dt
-                    wifiWindowBytes = 0
-                    lastSampleTime = now
-                    await onProgress(BoostProgressSnapshot(
-                        totalBytes: totalBytes,
-                        receivedBytes: offset,
-                        wifiBytesPerSec: wifiSpeed,
-                        cellularBytesPerSec: 0,
-                        activeWifiConnections: 1,
-                        activeCellularConnections: 0,
-                        supportsByteRanges: false,
-                        chunks: [],
-                        suggestedTitle: suggestedTitle
-                    ))
+        var attempts = 0
+        while !isCancelled {
+            do {
+                let req = URLRequest(url: currentURL)
+                let (bytes, response) = try await resilientSession.bytes(for: req)
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    throw BoostError.badHTTPStatus(http.statusCode)
                 }
+                if totalBytes <= 0, response.expectedContentLength > 0 {
+                    totalBytes = response.expectedContentLength
+                }
+
+                activeWifiCount = 1
+                defer { activeWifiCount = 0 }
+
+                var buffer = Data()
+                buffer.reserveCapacity(65_536)
+                var offset: Int64 = 0
+
+                for try await byte in bytes {
+                    if isCancelled { throw BoostError.cancelled }
+                    buffer.append(byte)
+                    if buffer.count >= 65_536 {
+                        try writer.write(buffer, at: offset)
+                        offset += Int64(buffer.count)
+                        wifiWindowBytes += Int64(buffer.count)
+                        buffer.removeAll(keepingCapacity: true)
+                        let now = Date()
+                        if now.timeIntervalSince(lastSampleTime) >= 0.35 {
+                            let dt = max(0.1, now.timeIntervalSince(lastSampleTime))
+                            wifiSpeed = Double(wifiWindowBytes) / dt
+                            wifiWindowBytes = 0
+                            lastSampleTime = now
+                            await onProgress(BoostProgressSnapshot(
+                                totalBytes: totalBytes,
+                                receivedBytes: offset,
+                                wifiBytesPerSec: wifiSpeed,
+                                cellularBytesPerSec: 0,
+                                activeWifiConnections: 1,
+                                activeCellularConnections: 0,
+                                supportsByteRanges: false,
+                                eTag: eTag,
+                                lastModified: lastModified,
+                                chunks: [],
+                                suggestedTitle: suggestedTitle
+                            ))
+                        }
+                    }
+                }
+                if !buffer.isEmpty {
+                    try writer.write(buffer, at: offset)
+                    offset += Int64(buffer.count)
+                }
+                totalBytes = max(totalBytes, offset)
+                return
+            } catch {
+                if isCancelled { throw BoostError.cancelled }
+                attempts += 1
+                if Self.isTransientNetworkError(error) && attempts < 6 {
+                    await waitForConnectivityOrBackoff(attempt: attempts)
+                    continue
+                }
+                throw error
             }
         }
-        if !buffer.isEmpty {
-            try writer.write(buffer, at: offset)
-            offset += Int64(buffer.count)
+    }
+
+    // MARK: - Helpers
+
+    private static func isTransientNetworkError(_ error: Error) -> Bool {
+        if let urlErr = error as? URLError {
+            switch urlErr.code {
+            case .notConnectedToInternet, .networkConnectionLost, .timedOut,
+                 .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed:
+                return true
+            case .cancelled:
+                return true
+            default:
+                break
+            }
         }
-        totalBytes = max(totalBytes, offset)
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            return [-1009, -1005, -1001, -1004, -1006, -1020, -999].contains(ns.code)
+        }
+        if ns.domain == NSPOSIXErrorDomain {
+            return [53, 54, 57, 60, 32, 89].contains(ns.code) // ECONNABORTED, ECONNRESET, ENOTCONN, ETIMEDOUT, EPIPE, ECANCELED
+        }
+        if error is NWError {
+            return true
+        }
+        return false
+    }
+
+    private func waitForConnectivityOrBackoff(attempt: Int) async {
+        let maxWaitNs: UInt64 = UInt64(min(8, attempt * 2)) * 1_000_000_000
+        let stepNs: UInt64 = 500_000_000
+        var waited: UInt64 = 0
+        while waited < maxWaitNs && !isCancelled {
+            let online = await MainActor.run { InterfaceAvailabilityMonitor.shared.anyNetworkAvailable }
+            if online && waited >= stepNs { return }
+            try? await Task.sleep(nanoseconds: stepNs)
+            waited += stepNs
+        }
     }
 
     private func emitProgress(to handler: @escaping @Sendable (BoostProgressSnapshot) async -> Void) async {
@@ -618,16 +838,30 @@ public actor DualBoostJob {
             activeWifiConnections: activeWifiCount,
             activeCellularConnections: activeCellCount,
             supportsByteRanges: supportsRanges,
+            eTag: eTag,
+            lastModified: lastModified,
             chunks: chunks,
             suggestedTitle: suggestedTitle
         )
         await handler(snap)
     }
 
-    private func saveCheckpoint() {
+    private func saveCheckpoint(force: Bool) {
         guard !chunks.isEmpty, totalBytes > 0 else { return }
+        let now = Date()
+        if !force && now.timeIntervalSince(lastCheckpointSaveTime) < 1.0 {
+            return
+        }
+        lastCheckpointSaveTime = now
         let sig = SHA256Verifier.computeBoundarySignature(for: stagingFileURL)
-        let ck = BoostCheckpoint(url: currentURL.absoluteString, totalBytes: totalBytes, boundarySignature: sig, chunks: chunks)
+        let ck = BoostCheckpoint(
+            url: currentURL.absoluteString,
+            totalBytes: totalBytes,
+            eTag: eTag,
+            lastModified: lastModified,
+            boundarySignature: sig,
+            chunks: chunks
+        )
         if let data = try? JSONEncoder().encode(ck) {
             try? data.write(to: checkpointURL, options: .atomic)
         }

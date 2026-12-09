@@ -46,6 +46,14 @@ public final class AppSettings: ObservableObject {
         }
     }
 
+    @Published public var downloadPartsCount: Int {
+        didSet {
+            let clamped = min(32, max(1, downloadPartsCount))
+            if clamped != downloadPartsCount { downloadPartsCount = clamped }
+            defaults.set(clamped, forKey: Keys.partsCount)
+        }
+    }
+
     @Published public var speedUnit: SpeedUnit {
         didSet { defaults.set(speedUnit.rawValue, forKey: Keys.speedUnit) }
     }
@@ -64,7 +72,7 @@ public final class AppSettings: ObservableObject {
 
     @Published public var wifiParallelStreams: Int {
         didSet {
-            let clamped = min(6, max(1, wifiParallelStreams))
+            let clamped = min(8, max(1, wifiParallelStreams))
             if clamped != wifiParallelStreams { wifiParallelStreams = clamped }
             defaults.set(clamped, forKey: Keys.wifiStreams)
         }
@@ -88,6 +96,7 @@ public final class AppSettings: ObservableObject {
 
     private enum Keys {
         static let maxConcurrent = "bolt.maxConcurrent"
+        static let partsCount = "bolt.downloadPartsCount"
         static let speedUnit = "bolt.speedUnit"
         static let dualBoost = "bolt.dualBoost"
         static let adGuard = "bolt.adGuard"
@@ -105,6 +114,9 @@ public final class AppSettings: ObservableObject {
         let storedConcurrent = suite.integer(forKey: Keys.maxConcurrent)
         self.maxConcurrentDownloads = storedConcurrent == 0 ? 3 : min(5, max(1, storedConcurrent))
 
+        let storedParts = suite.integer(forKey: Keys.partsCount)
+        self.downloadPartsCount = storedParts == 0 ? 8 : min(32, max(1, storedParts))
+
         if let rawUnit = suite.string(forKey: Keys.speedUnit), let unit = SpeedUnit(rawValue: rawUnit) {
             self.speedUnit = unit
         } else {
@@ -116,7 +128,7 @@ public final class AppSettings: ObservableObject {
         self.autoVerifySHA256 = suite.object(forKey: Keys.autoSHA) as? Bool ?? true
 
         let storedWifi = suite.integer(forKey: Keys.wifiStreams)
-        self.wifiParallelStreams = storedWifi == 0 ? 4 : min(6, max(1, storedWifi))
+        self.wifiParallelStreams = storedWifi == 0 ? 4 : min(8, max(1, storedWifi))
 
         let storedCell = suite.integer(forKey: Keys.cellStreams)
         self.cellularParallelStreams = storedCell == 0 ? 2 : min(4, max(1, storedCell))

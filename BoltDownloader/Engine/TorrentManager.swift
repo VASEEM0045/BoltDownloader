@@ -1,5 +1,18 @@
 import Foundation
 
+public struct PendingTorrentPreview: Identifiable {
+    public let id: UUID
+    public let isMagnet: Bool
+    public let sourceString: String
+    public let copiedTorrentURL: URL?
+    public var infoHash: String
+    public var title: String
+    public var totalBytes: Int64
+    public var isMetadataReady: Bool
+    public var peersConnected: Int
+    public var files: [TorrentFileEntry]
+}
+
 @MainActor
 public final class TorrentManager: ObservableObject {
     private let bridge: BoltTorrentBridge
@@ -36,9 +49,21 @@ public final class TorrentManager: ObservableObject {
         onStatusesUpdated?(statuses)
     }
 
-    public func addMagnet(_ magnet: String, id: UUID) throws -> String {
+    public func inspectTorrentFile(at url: URL) throws -> BoltTorrentPreview {
         var errText: NSString?
-        guard let hash = bridge.addMagnetURI(magnet, saveSubpath: id.uuidString, errorText: &errText) else {
+        guard let preview = bridge.inspectTorrentFile(atPath: url.path, errorText: &errText) else {
+            throw NSError(
+                domain: "BoltTorrent",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: (errText as String?) ?? "Could not inspect .torrent file"]
+            )
+        }
+        return preview
+    }
+
+    public func startMagnetMetadataPreview(_ magnet: String, id: UUID) throws -> String {
+        var errText: NSString?
+        guard let hash = bridge.addMagnetForMetadataPreview(magnet, saveSubpath: id.uuidString, errorText: &errText) else {
             throw NSError(
                 domain: "BoltTorrent",
                 code: 1,
@@ -48,9 +73,15 @@ public final class TorrentManager: ObservableObject {
         return hash
     }
 
-    public func addTorrentFile(at url: URL, id: UUID) throws -> String {
+    public func confirmMagnetPreview(infoHash: String, selectedIndices: [Int]) {
+        let nums = selectedIndices.map { NSNumber(value: $0) }
+        bridge.applySelectedFileIndices(nums, forHash: infoHash)
+    }
+
+    public func addTorrentFile(at url: URL, id: UUID, selectedIndices: [Int]?) throws -> String {
         var errText: NSString?
-        guard let hash = bridge.addTorrentFile(atPath: url.path, saveSubpath: id.uuidString, errorText: &errText) else {
+        let nums = selectedIndices?.map { NSNumber(value: $0) }
+        guard let hash = bridge.addTorrentFile(atPath: url.path, saveSubpath: id.uuidString, selectedIndices: nums, errorText: &errText) else {
             throw NSError(
                 domain: "BoltTorrent",
                 code: 2,
