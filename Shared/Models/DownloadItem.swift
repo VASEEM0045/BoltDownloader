@@ -7,6 +7,7 @@ public enum BoltConstants {
 
 public enum DownloadKind: String, Codable {
     case httpBoost
+    case hlsVideo
     case torrent
 }
 
@@ -158,6 +159,7 @@ public struct DownloadItem: Identifiable, Codable, Equatable {
     public var chunks: [ChunkProgressRecord]
     public var torrentStats: TorrentLiveStats?
     public var resumeDataPath: String?
+    public var hlsStatusText: String?
 
     public var combinedBytesPerSec: Double {
         wifiBytesPerSec + cellularBytesPerSec
@@ -237,7 +239,7 @@ public struct DownloadItem: Identifiable, Codable, Equatable {
         case localRelativePath, exportedLocationName, errorMessage, createdAt, updatedAt
         case supportsByteRanges, eTag, lastModified, partsTargetCount
         case accumulatedElapsedSeconds, activeRunStartedAt
-        case chunks, torrentStats, resumeDataPath
+        case chunks, torrentStats, resumeDataPath, hlsStatusText
     }
 
     public init(from decoder: Decoder) throws {
@@ -271,5 +273,6 @@ public struct DownloadItem: Identifiable, Codable, Equatable {
         chunks = try c.decodeIfPresent([ChunkProgressRecord].self, forKey: .chunks) ?? []
         torrentStats = try c.decodeIfPresent(TorrentLiveStats.self, forKey: .torrentStats)
         resumeDataPath = try c.decodeIfPresent(String.self, forKey: .resumeDataPath)
+        hlsStatusText = try c.decodeIfPresent(String.self, forKey: .hlsStatusText)
     }
 }

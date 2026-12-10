@@ -16,6 +16,7 @@ struct BoltDownloaderApp: App {
                 .environmentObject(settings)
                 .environmentObject(interfaceMonitor)
                 .preferredColorScheme(themeManager.tokens.colorScheme)
+                .dynamicTypeSize(themeManager.fontScale.dynamicTypeSize)
                 .onOpenURL { url in
                     coordinator.handleIncomingURL(url)
                 }

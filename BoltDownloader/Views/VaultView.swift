@@ -25,6 +25,7 @@ struct VaultView: View {
     @EnvironmentObject private var settings: AppSettings
 
     @State private var previewURL: URL?
+    @State private var playingMedia: PlayableMediaSource?
     @State private var verifyTarget: DownloadItem?
     @State private var expectedHashInput: String = ""
     @State private var pendingExportItemID: UUID?
@@ -160,6 +161,9 @@ struct VaultView: View {
             .navigationTitle("APFS Vault & USB")
             .navigationBarTitleDisplayMode(.inline)
             .quickLookPreview($previewURL)
+            .sheet(item: $playingMedia) { media in
+                CustomMediaPlayerSheet(source: media, onGoToDownloads: {})
+            }
             .alert("SHA-256 Verification", isPresented: Binding(
                 get: { verifyTarget != nil },
                 set: { if !$0 { verifyTarget = nil } }
@@ -247,14 +251,32 @@ struct VaultView: View {
 
             HStack(spacing: 8) {
                 if let fileURL {
-                    Button {
-                        previewURL = fileURL
-                    } label: {
-                        Label("Preview", systemImage: "eye")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity)
+                    if desc.category == .video || desc.category == .music {
+                        Button {
+                            playingMedia = PlayableMediaSource(
+                                url: fileURL,
+                                title: item.title,
+                                isHLS: false,
+                                isAudio: desc.category == .music,
+                                referrerURL: nil
+                            )
+                        } label: {
+                            Label("Play", systemImage: "play.fill")
+                                .font(.caption.weight(.bold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(tokens.accent)
+                    } else {
+                        Button {
+                            previewURL = fileURL
+                        } label: {
+                            Label("Preview", systemImage: "eye")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
                 }
 
                 Button {

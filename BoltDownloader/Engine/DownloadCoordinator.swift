@@ -15,6 +15,8 @@ public final class DownloadCoordinator: ObservableObject {
     private let torrentManager = TorrentManager()
     private var activeBoostJobs: [UUID: DualBoostJob] = [:]
     private var activeBoostTasks: [UUID: Task<Void, Never>] = [:]
+    private var activeHLSJobs: [UUID: HLSDownloadAndMP4Job] = [:]
+    private var activeHLSTasks: [UUID: Task<Void, Never>] = [:]
     private let persistenceURL: URL
 
     private init() {
@@ -45,7 +47,7 @@ public final class DownloadCoordinator: ObservableObject {
         }
         self.items = decoded.map { item in
             var copy = item
-            if copy.kind == .httpBoost && (copy.state == .downloading || copy.state == .verifying) {
+            if (copy.kind == .httpBoost || copy.kind == .hlsVideo) && (copy.state == .downloading || copy.state == .verifying) {
                 // Close any prior elapsed run window cleanly and mark paused ready for auto/manual resume
                 if let started = copy.activeRunStartedAt {
                     copy.accumulatedElapsedSeconds += max(0, copy.updatedAt.timeIntervalSince(started))
@@ -291,19 +293,24 @@ public final class DownloadCoordinator: ObservableObject {
             return
         }
 
-        let fallback = StoragePaths.sanitizedFilename(url.lastPathComponent, fallback: url.host ?? "download.bin")
-        let title = (customFilename?.isEmpty == false) ? StoragePaths.sanitizedFilename(customFilename!) : fallback
+        let isHLS = url.path.lowercased().contains(".m3u8") || trimmed.lowercased().contains(".m3u8")
+        let fallback = StoragePaths.sanitizedFilename(url.lastPathComponent, fallback: isHLS ? "stream.mp4" : (url.host ?? "download.bin"))
+        var title = (customFilename?.isEmpty == false) ? StoragePaths.sanitizedFilename(customFilename!) : fallback
+        if isHLS && !title.lowercased().hasSuffix(".mp4") {
+            let stem = (title as NSString).deletingPathExtension
+            title = StoragePaths.sanitizedFilename("\(stem.isEmpty ? "video" : stem).mp4")
+        }
         let normalizedSHA = SHA256Verifier.normalize(expectedSHA256)
         let item = DownloadItem(
             title: title,
             sourceURL: trimmed,
             referrerURL: referrerURL,
-            kind: .httpBoost,
+            kind: isHLS ? .hlsVideo : .httpBoost,
             state: .queued,
-            boostEnabled: boostEnabled,
+            boostEnabled: isHLS ? false : boostEnabled,
             totalBytes: knownSize,
-            supportsByteRanges: supportsByteRanges,
-            partsTargetCount: AppSettings.shared.downloadPartsCount,
+            supportsByteRanges: isHLS ? true : supportsByteRanges,
+            partsTargetCount: isHLS ? 4 : AppSettings.shared.downloadPartsCount,
             expectedSHA256: normalizedSHA
         )
         items.insert(item, at: 0)
@@ -343,15 +350,78 @@ public final class DownloadCoordinator: ObservableObject {
 
     private func scheduleQueuedHTTPDownloads() {
         let maxConcurrent = AppSettings.shared.maxConcurrentDownloads
-        let activeCount = items.filter { $0.kind == .httpBoost && $0.state == .downloading }.count
+        let activeCount = items.filter { ($0.kind == .httpBoost || $0.kind == .hlsVideo) && $0.state == .downloading }.count
         var slotsAvailable = max(0, maxConcurrent - activeCount)
 
         for index in items.indices.reversed() where slotsAvailable > 0 {
             if items[index].kind == .httpBoost && items[index].state == .queued {
                 startHTTPDownload(at: index)
                 slotsAvailable -= 1
+            } else if items[index].kind == .hlsVideo && items[index].state == .queued {
+                startHLSDownload(at: index)
+                slotsAvailable -= 1
             }
         }
+    }
+
+    private func startHLSDownload(at index: Int) {
+        let item = items[index]
+        guard let url = URL(string: item.sourceURL) else {
+            items[index].state = .failed
+            items[index].errorMessage = "Invalid HLS URL"
+            savePersistedItems()
+            return
+        }
+
+        items[index].state = .downloading
+        items[index].errorMessage = nil
+        items[index].hlsStatusText = "Starting HLS..."
+        items[index].activeRunStartedAt = Date()
+        items[index].updatedAt = Date()
+        savePersistedItems()
+
+        let job = HLSDownloadAndMP4Job(
+            id: item.id,
+            url: url,
+            suggestedTitle: item.title,
+            referrerURL: item.referrerURL
+        )
+        activeHLSJobs[item.id] = job
+
+        let itemID = item.id
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await job.run { snap in
+                    await MainActor.run {
+                        guard let idx = self.items.firstIndex(where: { $0.id == itemID }) else { return }
+                        self.items[idx].receivedBytes = snap.totalBytesDownloaded
+                        self.items[idx].totalBytes = snap.estimatedTotalBytes
+                        self.items[idx].wifiBytesPerSec = snap.bytesPerSec
+                        self.items[idx].hlsStatusText = snap.statusText
+                        self.items[idx].updatedAt = Date()
+                    }
+                }
+                await MainActor.run {
+                    self.activeHLSJobs.removeValue(forKey: itemID)
+                    self.activeHLSTasks.removeValue(forKey: itemID)
+                }
+                await self.finishHTTPDownload(id: itemID, stagedURL: result.outputURL, filename: result.finalFilename, totalBytes: result.totalBytes)
+            } catch HLSError.cancelled {
+                await MainActor.run {
+                    self.activeHLSJobs.removeValue(forKey: itemID)
+                    self.activeHLSTasks.removeValue(forKey: itemID)
+                    self.markPaused(id: itemID)
+                }
+            } catch {
+                await MainActor.run {
+                    self.activeHLSJobs.removeValue(forKey: itemID)
+                    self.activeHLSTasks.removeValue(forKey: itemID)
+                    self.markFailed(id: itemID, message: error.localizedDescription)
+                }
+            }
+        }
+        activeHLSTasks[item.id] = task
     }
 
     private func startHTTPDownload(at index: Int) {
@@ -528,6 +598,14 @@ public final class DownloadCoordinator: ObservableObject {
                 items[idx].state = .paused
                 savePersistedItems()
             }
+        } else if items[idx].kind == .hlsVideo {
+            if let job = activeHLSJobs[id] {
+                Task { await job.cancel() }
+            } else {
+                closeElapsedWindow(at: idx)
+                items[idx].state = .paused
+                savePersistedItems()
+            }
         } else if let hash = items[idx].torrentStats?.infoHash {
             torrentManager.pause(infoHash: hash)
             closeElapsedWindow(at: idx)
@@ -539,7 +617,7 @@ public final class DownloadCoordinator: ObservableObject {
 
     public func resume(id: UUID) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        if items[idx].kind == .httpBoost {
+        if items[idx].kind == .httpBoost || items[idx].kind == .hlsVideo {
             items[idx].state = .queued
             items[idx].errorMessage = nil
             savePersistedItems()
@@ -556,7 +634,7 @@ public final class DownloadCoordinator: ObservableObject {
         let trimmed = newURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard URL(string: trimmed) != nil,
               let idx = items.firstIndex(where: { $0.id == id }),
-              items[idx].kind == .httpBoost else { return }
+              (items[idx].kind == .httpBoost || items[idx].kind == .hlsVideo) else { return }
         items[idx].sourceURL = trimmed
         if let referrerURL, !referrerURL.isEmpty {
             items[idx].referrerURL = referrerURL
@@ -658,6 +736,13 @@ public final class DownloadCoordinator: ObservableObject {
         activeBoostJobs.removeValue(forKey: id)
         activeBoostTasks.removeValue(forKey: id)
 
+        if let hlsJob = activeHLSJobs[id] {
+            Task { await hlsJob.cancel() }
+        }
+        activeHLSTasks[id]?.cancel()
+        activeHLSJobs.removeValue(forKey: id)
+        activeHLSTasks.removeValue(forKey: id)
+
         if item.kind == .torrent, let hash = item.torrentStats?.infoHash, !hash.isEmpty {
             torrentManager.remove(infoHash: hash, deleteFiles: removeFiles)
         }
@@ -667,8 +752,12 @@ public final class DownloadCoordinator: ObservableObject {
             }
             let part = StoragePaths.stagingDirectory.appendingPathComponent("\(id.uuidString).boltpart")
             let meta = StoragePaths.stagingDirectory.appendingPathComponent("\(id.uuidString).boltmeta")
+            let hlsDir = StoragePaths.stagingDirectory.appendingPathComponent("hls_\(id.uuidString)", isDirectory: true)
+            let hlsMp4 = StoragePaths.stagingDirectory.appendingPathComponent("\(id.uuidString).mp4")
             try? FileManager.default.removeItem(at: part)
             try? FileManager.default.removeItem(at: meta)
+            try? FileManager.default.removeItem(at: hlsDir)
+            try? FileManager.default.removeItem(at: hlsMp4)
             let torrentDir = StoragePaths.torrentsDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
             try? FileManager.default.removeItem(at: torrentDir)
         }

@@ -41,6 +41,25 @@ public struct BrowserHistoryEntry: Identifiable, Codable, Equatable {
     }
 }
 
+public struct DetectedMediaItem: Identifiable, Equatable {
+    public let id = UUID()
+    public let urlString: String
+    public let title: String
+    public let isHLS: Bool
+    public let isAudio: Bool
+    public let referrerURL: String?
+    public let detectedAt: Date
+}
+
+public struct GrabbedPageLink: Identifiable, Equatable {
+    public let id = UUID()
+    public let urlString: String
+    public let filename: String
+    public let category: BoltFileCategory
+    public let isHLS: Bool
+    public let referrerURL: String?
+}
+
 private struct BrowserPersistedState: Codable {
     var tabs: [BrowserTab]
     var bookmarks: [BrowserBookmark]
@@ -77,11 +96,19 @@ public final class BoltBrowserStore: ObservableObject {
     @Published public var pendingPrompt: InterceptedDownloadPrompt?
     @Published public var shareSheetURL: URL?
 
+    @Published public var detectedMediaByTab: [UUID: [DetectedMediaItem]] = [:]
+    @Published public var blockedAdsCountByTab: [UUID: Int] = [:]
+    @Published public var desktopModeEnabled: Bool = false
+    @Published public var autoOpenVideoInCustomPlayer: Bool = true
+    @Published public var activePlayerSource: PlayableMediaSource?
+
     public var webViews: [UUID: WKWebView] = [:]
     private let legacyTabsURL: URL
     private let stateURL: URL
     private var lastInterceptedURL: String?
     private var lastInterceptedAt: Date?
+    private var lastAutoPlayerURL: String?
+    private var lastAutoPlayerAt: Date?
 
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -115,6 +142,14 @@ public final class BoltBrowserStore: ObservableObject {
         tabs.first(where: { $0.id == activeTabID })
     }
 
+    public var activeDetectedMedia: [DetectedMediaItem] {
+        detectedMediaByTab[activeTabID] ?? []
+    }
+
+    public var activeBlockedAdsCount: Int {
+        blockedAdsCountByTab[activeTabID] ?? 0
+    }
+
     public func saveState() {
         let state = BrowserPersistedState(tabs: tabs, bookmarks: bookmarks, history: history)
         if let data = try? JSONEncoder().encode(state) {
@@ -132,6 +167,8 @@ public final class BoltBrowserStore: ObservableObject {
 
     public func closeTab(id: UUID) {
         webViews.removeValue(forKey: id)
+        detectedMediaByTab.removeValue(forKey: id)
+        blockedAdsCountByTab.removeValue(forKey: id)
         tabs.removeAll(where: { $0.id == id })
         if tabs.isEmpty {
             let fresh = BrowserTab()
@@ -183,6 +220,8 @@ public final class BoltBrowserStore: ObservableObject {
             addressText = url.absoluteString
             saveState()
         }
+        detectedMediaByTab[activeTabID] = []
+        blockedAdsCountByTab[activeTabID] = 0
         webViews[activeTabID]?.load(URLRequest(url: url))
     }
 
@@ -204,7 +243,157 @@ public final class BoltBrowserStore: ObservableObject {
         }
     }
 
-    // MARK: - Bookmarks & History (Req #11)
+    // MARK: - Media Sniffer & Ad Counter
+
+    public func recordDetectedMedia(tabID: UUID, urlString: String, title: String?, isHLS: Bool, isAudio: Bool, referrer: String?) {
+        let clean = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.hasPrefix("http") else { return }
+        // Ignore raw segment URLs (.ts / .m4s) if playlist or media already captured
+        let lowerPath = (URL(string: clean)?.path ?? clean).lowercased()
+        if lowerPath.hasSuffix(".ts") || lowerPath.hasSuffix(".m4s") { return }
+
+        var list = detectedMediaByTab[tabID] ?? []
+        if list.contains(where: { $0.urlString == clean }) { return }
+
+        let fallbackTitle = URL(string: clean)?.lastPathComponent.nilIfEmpty ?? (isHLS ? "HLS Video Stream" : "Media File")
+        let displayTitle = (title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty) ?? fallbackTitle
+        list.insert(
+            DetectedMediaItem(
+                urlString: clean,
+                title: displayTitle,
+                isHLS: isHLS || lowerPath.contains(".m3u8"),
+                isAudio: isAudio,
+                referrerURL: referrer,
+                detectedAt: Date()
+            ),
+            at: 0
+        )
+        detectedMediaByTab[tabID] = list
+    }
+
+    public func recordBlockedAd(tabID: UUID) {
+        blockedAdsCountByTab[tabID, default: 0] += 1
+    }
+
+    public func openInCustomPlayer(
+        urlString: String,
+        title: String?,
+        isHLS: Bool,
+        isAudio: Bool,
+        referrer: String?,
+        isAutoTrigger: Bool = false
+    ) {
+        guard let url = URL(string: urlString), urlString.hasPrefix("http") else { return }
+        if isAutoTrigger {
+            guard autoOpenVideoInCustomPlayer,
+                  activePlayerSource == nil,
+                  pendingPrompt == nil,
+                  DownloadCoordinator.shared.pendingTorrentPreview == nil else { return }
+            let now = Date()
+            if lastAutoPlayerURL == urlString, let at = lastAutoPlayerAt, now.timeIntervalSince(at) < 4.0 {
+                return
+            }
+            lastAutoPlayerURL = urlString
+            lastAutoPlayerAt = now
+        }
+        let cleanTitle = (title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
+            ?? (url.lastPathComponent.nilIfEmpty ?? "Video Stream")
+        activePlayerSource = PlayableMediaSource(
+            url: url,
+            title: cleanTitle,
+            isHLS: isHLS || url.path.lowercased().contains(".m3u8"),
+            isAudio: isAudio,
+            referrerURL: referrer
+        )
+    }
+
+    // MARK: - File Grabber (DOM + Sniffed Streams + Custom URL Scan)
+
+    public func grabLinksFromActivePage() async -> [GrabbedPageLink] {
+        var results: [GrabbedPageLink] = []
+        var seen: Set<String> = []
+        let pageURL = webViews[activeTabID]?.url?.absoluteString ?? activeTab?.urlString
+
+        // 1. Include all sniffed HLS / media streams from this tab
+        for media in activeDetectedMedia {
+            if seen.insert(media.urlString).inserted {
+                let name = media.isHLS ? "\(StoragePaths.sanitizedFilename(media.title, fallback: "stream")).mp4" : StoragePaths.sanitizedFilename(media.title, fallback: "media.mp4")
+                results.append(GrabbedPageLink(
+                    urlString: media.urlString,
+                    filename: name,
+                    category: media.isAudio ? .music : .video,
+                    isHLS: media.isHLS,
+                    referrerURL: media.referrerURL ?? pageURL
+                ))
+            }
+        }
+
+        // 2. Scan active DOM for all links, video/audio sources, and high-res images
+        if let wv = webViews[activeTabID],
+           let raw = try? await wv.evaluateJavaScript(Self.fileGrabberJSSource) as? [[String: String]] {
+            for entry in raw {
+                guard let urlStr = entry["url"], !urlStr.isEmpty, seen.insert(urlStr).inserted,
+                      let url = URL(string: urlStr) else { continue }
+                let label = entry["name"]?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                let lastComp = url.lastPathComponent.nilIfEmpty ?? (url.host ?? "file")
+                let filename = StoragePaths.sanitizedFilename(label ?? lastComp, fallback: lastComp)
+                let isHLS = url.path.lowercased().contains(".m3u8")
+                let isTorrent = url.scheme?.lowercased() == "magnet" || url.pathExtension.lowercased() == "torrent"
+                let desc = FileTypeHelper.describe(filename: url.pathExtension.isEmpty ? filename : url.lastPathComponent, isTorrent: isTorrent)
+                results.append(GrabbedPageLink(
+                    urlString: urlStr,
+                    filename: isHLS ? "\((filename as NSString).deletingPathExtension).mp4" : filename,
+                    category: desc.category,
+                    isHLS: isHLS,
+                    referrerURL: pageURL
+                ))
+            }
+        }
+
+        return results
+    }
+
+    public func grabLinksFromRemoteURL(_ urlString: String) async -> [GrabbedPageLink] {
+        guard let targetURL = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let (data, _) = try? await URLSession.shared.data(from: targetURL),
+              let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) else {
+            return []
+        }
+
+        var results: [GrabbedPageLink] = []
+        var seen: Set<String> = []
+        let pattern = #"(?:href|src)=["']([^"'#]+)["']"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return [] }
+        let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
+        for m in matches {
+            guard let r = Range(m.range(at: 1), in: html) else { continue }
+            let rawLink = String(html[r])
+            let resolved: URL? = rawLink.lowercased().hasPrefix("magnet:")
+                ? URL(string: rawLink)
+                : URL(string: rawLink, relativeTo: targetURL)?.absoluteURL
+            guard let finalURL = resolved else { continue }
+            let abs = finalURL.absoluteString
+            let isMediaOrDownload = Self.looksLikeDownloadableFile(url: finalURL)
+                || finalURL.scheme?.lowercased() == "magnet"
+                || finalURL.path.lowercased().contains(".m3u8")
+            guard isMediaOrDownload, seen.insert(abs).inserted else { continue }
+
+            let isHLS = finalURL.path.lowercased().contains(".m3u8")
+            let isTorrent = finalURL.scheme?.lowercased() == "magnet" || finalURL.pathExtension.lowercased() == "torrent"
+            let filename = StoragePaths.sanitizedFilename(finalURL.lastPathComponent, fallback: isTorrent ? "torrent" : "file")
+            let desc = FileTypeHelper.describe(filename: filename, isTorrent: isTorrent)
+            results.append(GrabbedPageLink(
+                urlString: abs,
+                filename: isHLS ? "\((filename as NSString).deletingPathExtension).mp4" : filename,
+                category: desc.category,
+                isHLS: isHLS,
+                referrerURL: urlString
+            ))
+        }
+        return results
+    }
+
+    // MARK: - Bookmarks & History
 
     public func isBookmarked(_ urlString: String) -> Bool {
         bookmarks.contains { $0.urlString == urlString }
@@ -255,7 +444,7 @@ public final class BoltBrowserStore: ObservableObject {
         saveState()
     }
 
-    // MARK: - Download & Link Refresh Interception (Req #2, #3, #10)
+    // MARK: - Download & Link Refresh Interception
 
     public func handleInterceptedDownload(
         url: URL,
@@ -266,7 +455,6 @@ public final class BoltBrowserStore: ObservableObject {
         let urlStr = url.absoluteString
         let now = Date()
 
-        // Never re-open or start duplicate popups if one is already open or just fired
         if pendingPrompt != nil || DownloadCoordinator.shared.pendingTorrentPreview != nil {
             return
         }
@@ -309,23 +497,26 @@ public final class BoltBrowserStore: ObservableObject {
             return
         }
 
+        let isHLS = url.path.lowercased().contains(".m3u8") || (mimeType?.lowercased().contains("mpegurl") == true)
         let initialName = (suggestedFilename?.isEmpty == false)
             ? StoragePaths.sanitizedFilename(suggestedFilename!)
-            : StoragePaths.sanitizedFilename(url.lastPathComponent, fallback: url.host ?? "download.bin")
+            : StoragePaths.sanitizedFilename(url.lastPathComponent, fallback: isHLS ? "stream.mp4" : (url.host ?? "download.bin"))
 
         let prompt = InterceptedDownloadPrompt(
             urlString: urlStr,
             referrerURL: currentPageURL,
-            filename: initialName,
+            filename: isHLS ? "\((initialName as NSString).deletingPathExtension).mp4" : initialName,
             isMagnet: false,
             isTorrentFile: false,
-            isProbing: true,
+            isProbing: !isHLS,
             totalBytes: 0,
             supportsByteRanges: false,
-            mimeType: mimeType
+            mimeType: isHLS ? "application/vnd.apple.mpegurl" : mimeType
         )
         let promptID = prompt.id
         self.pendingPrompt = prompt
+
+        guard !isHLS else { return }
 
         Task {
             let probe = try? await RemoteFileProbeResult.inspect(url: url)
@@ -350,14 +541,14 @@ public final class BoltBrowserStore: ObservableObject {
             "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "tgz",
             "ipa", "tipa", "apk", "apks", "xapk", "dmg", "pkg", "exe", "msi", "iso", "img",
             "mp4", "mkv", "mov", "avi", "webm", "m4v", "mp3", "flac", "wav", "aac", "m4a",
-            "pdf", "epub", "torrent", "bin", "deb"
+            "pdf", "epub", "torrent", "bin", "deb", "m3u8"
         ]
         return downloadableExts.contains(ext)
     }
 
     public static func looksLikeDownloadableMIME(_ mime: String?) -> Bool {
         guard let mime = mime?.lowercased() else { return false }
-        if mime.contains("bittorrent") { return true }
+        if mime.contains("bittorrent") || mime.contains("mpegurl") { return true }
         if mime.contains("octet-stream") || mime.contains("zip") || mime.contains("x-rar") || mime.contains("x-7z") {
             return true
         }
@@ -365,5 +556,141 @@ public final class BoltBrowserStore: ObservableObject {
             return true
         }
         return false
+    }
+
+    // MARK: - Injected Media Sniffer & DOM Grabber JS
+
+    public static let mediaSnifferScriptSource: String = """
+    (function() {
+      if (window.__boltMediaSnifferInstalled) return;
+      window.__boltMediaSnifferInstalled = true;
+
+      const mediaPattern = /\\.(m3u8|mp4|m4a|mp3|aac|webm|mkv|mov|ogg|wav|flac)(\\?|#|$)/i;
+      const seen = new Set();
+      let latestHLS = null;
+      let latestMedia = null;
+
+      function reportMedia(url, kind, title) {
+        if (!url || typeof url !== 'string') return;
+        try {
+          const abs = new URL(url, location.href).href;
+          if (!abs.startsWith('http')) return;
+          const lower = abs.toLowerCase();
+          if (lower.endsWith('.ts') || lower.endsWith('.m4s')) return;
+          if (!mediaPattern.test(abs) && kind !== 'video' && kind !== 'audio' && !lower.includes('m3u8')) return;
+          const isHLS = lower.includes('.m3u8');
+          const isAudio = kind === 'audio' || /\\.(mp3|m4a|aac|ogg|wav|flac)(\\?|#|$)/i.test(abs);
+          if (isHLS) latestHLS = abs;
+          latestMedia = abs;
+          if (seen.has(abs)) return;
+          seen.add(abs);
+          window.webkit?.messageHandlers?.boltMediaSniffer?.postMessage({
+            event: 'detected',
+            url: abs,
+            isHLS: isHLS,
+            isAudio: isAudio,
+            title: title || document.title || ''
+          });
+        } catch (e) {}
+      }
+
+      const origFetch = window.fetch;
+      if (origFetch) {
+        window.fetch = function(input) {
+          try {
+            const url = (typeof input === 'string') ? input : (input && input.url);
+            reportMedia(url, 'fetch', document.title);
+          } catch (e) {}
+          return origFetch.apply(this, arguments);
+        };
+      }
+
+      const origOpen = XMLHttpRequest.prototype.open;
+      XMLHttpRequest.prototype.open = function(method, url) {
+        try { reportMedia(url, 'xhr', document.title); } catch (e) {}
+        return origOpen.apply(this, arguments);
+      };
+
+      function attachPlayerHook(el) {
+        if (el.__boltHooked) return;
+        el.__boltHooked = true;
+        el.addEventListener('play', function() {
+          try {
+            if (el.muted && el.autoplay) return;
+            const raw = el.currentSrc || el.src || '';
+            let target = (raw && raw.startsWith('http')) ? raw : (latestHLS || latestMedia);
+            if (!target || !target.startsWith('http')) return;
+            const lower = target.toLowerCase();
+            const isHLS = lower.includes('.m3u8');
+            const isAudio = el.tagName.toLowerCase() === 'audio' || /\\.(mp3|m4a|aac|ogg|wav|flac)(\\?|#|$)/i.test(lower);
+            el.pause();
+            window.webkit?.messageHandlers?.boltMediaSniffer?.postMessage({
+              event: 'playInCustomPlayer',
+              url: target,
+              isHLS: isHLS,
+              isAudio: isAudio,
+              title: document.title || ''
+            });
+          } catch (e) {}
+        }, true);
+      }
+
+      function scanElements() {
+        document.querySelectorAll('video, audio, source').forEach(el => {
+          const tag = el.tagName.toLowerCase();
+          if (tag === 'video' || tag === 'audio') attachPlayerHook(el);
+          const src = el.currentSrc || el.src || el.getAttribute('src');
+          const kind = tag === 'audio' ? 'audio' : 'video';
+          if (src) reportMedia(src, kind, document.title);
+        });
+      }
+
+      document.addEventListener('DOMContentLoaded', scanElements);
+      const obs = new MutationObserver(scanElements);
+      obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+      setInterval(scanElements, 2500);
+    })();
+    """
+
+    public static let fileGrabberJSSource: String = """
+    (function() {
+      const out = [];
+      const seen = new Set();
+      const exts = /\\.(mp4|mkv|mov|avi|webm|m4v|m3u8|mp3|flac|wav|aac|m4a|zip|rar|7z|tar|gz|bz2|xz|ipa|tipa|apk|dmg|pkg|exe|msi|iso|pdf|epub|torrent|jpg|jpeg|png|webp|gif)(\\?|#|$)/i;
+      function push(url, name) {
+        if (!url || typeof url !== 'string') return;
+        try {
+          if (url.startsWith('magnet:')) {
+            if (!seen.has(url)) { seen.add(url); out.push({ url: url, name: name || 'Magnet Link' }); }
+            return;
+          }
+          const abs = new URL(url, location.href).href;
+          if (!abs.startsWith('http') || seen.has(abs)) return;
+          seen.add(abs);
+          out.push({ url: abs, name: name || '' });
+        } catch (e) {}
+      }
+      document.querySelectorAll('a[href]').forEach(a => {
+        const href = a.getAttribute('href') || a.href;
+        if (href && (href.startsWith('magnet:') || exts.test(href) || a.hasAttribute('download'))) {
+          push(href, (a.getAttribute('download') || a.innerText || '').trim());
+        }
+      });
+      document.querySelectorAll('video, audio, source').forEach(m => {
+        push(m.currentSrc || m.src || m.getAttribute('src'), document.title);
+      });
+      document.querySelectorAll('img[src]').forEach(img => {
+        const s = img.currentSrc || img.src;
+        if (s && (img.naturalWidth >= 250 || exts.test(s))) push(s, img.alt || '');
+      });
+      return out;
+    })();
+    """
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        let t = trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
     }
 }

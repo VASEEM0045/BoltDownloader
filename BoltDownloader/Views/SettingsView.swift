@@ -29,6 +29,32 @@ struct SettingsView: View {
                                     themePreviewCard(themeID, activeTokens: tokens)
                                 }
                             }
+
+                            Divider().overlay(tokens.border)
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("APP FONT & DISPLAY SIZE")
+                                        .font(.caption2.weight(.bold))
+                                        .tracking(0.9)
+                                        .foregroundStyle(tokens.textSecondary)
+                                    Spacer()
+                                    Text(themeManager.fontScale.rawValue)
+                                        .font(tokens.telemetryFont(size: 11, weight: .bold))
+                                        .foregroundStyle(tokens.accent)
+                                }
+
+                                Picker("Font Size", selection: $themeManager.fontScale) {
+                                    ForEach(AppFontScale.allCases) { scale in
+                                        Text(scale.rawValue).tag(scale)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+
+                                Text("Preview: Download speed & titles scale across the whole app.")
+                                    .font(.caption)
+                                    .foregroundStyle(tokens.textSecondary)
+                            }
                         }
                         .padding(14)
                         .boltCard(tokens)

@@ -11,12 +11,16 @@ struct BrowserView: View {
     @StateObject private var browser = BoltBrowserStore.shared
     @State private var showingTabsSheet = false
     @State private var showingLibrarySheet = false
+    @State private var showingMediaSheet = false
+    @State private var showingAdvancedSheet = false
+    @State private var showingFileGrabberSheet = false
 
     var body: some View {
         let tokens = themeManager.tokens
         let currentURL = browser.activeTab?.urlString ?? ""
         let currentTitle = browser.activeTab?.title ?? ""
         let isStarred = browser.isBookmarked(currentURL)
+        let mediaCount = browser.activeDetectedMedia.count
 
         NavigationStack {
             ZStack {
@@ -49,14 +53,28 @@ struct BrowserView: View {
                         .background(tokens.warning.opacity(0.14))
                     }
 
-                    // Address & AdGuard Bar
+                    // Clean Top URL Bar + AdBlock ON/OFF Switch (No "AdGuard Browser" branding)
                     HStack(spacing: 8) {
                         Button {
                             settings.adGuardEnabled.toggle()
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 150_000_000)
+                                browser.webViews[browser.activeTabID]?.reload()
+                            }
                         } label: {
-                            Image(systemName: settings.adGuardEnabled ? "shield.checkered" : "shield.slash")
-                                .foregroundStyle(settings.adGuardEnabled ? tokens.success : tokens.textSecondary)
+                            HStack(spacing: 4) {
+                                Image(systemName: settings.adGuardEnabled ? "shield.checkered" : "shield.slash")
+                                    .font(.system(size: 12, weight: .bold))
+                                Text(settings.adGuardEnabled ? "ON" : "OFF")
+                                    .font(.system(size: 10, weight: .heavy))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background((settings.adGuardEnabled ? tokens.success : tokens.textSecondary).opacity(0.18))
+                            .foregroundStyle(settings.adGuardEnabled ? tokens.success : tokens.textSecondary)
+                            .clipShape(Capsule())
                         }
+                        .accessibilityLabel(settings.adGuardEnabled ? "AdBlocker On" : "AdBlocker Off")
 
                         SelectableURLTextField(
                             text: $browser.addressText,
@@ -93,8 +111,8 @@ struct BrowserView: View {
                                 .foregroundStyle(tokens.textSecondary)
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
                     .boltCard(tokens, elevated: true)
                     .padding(.horizontal, 12)
                     .padding(.top, 8)
@@ -112,6 +130,7 @@ struct BrowserView: View {
                                 tabID: tab.id,
                                 initialURLString: tab.urlString,
                                 adGuardEnabled: settings.adGuardEnabled,
+                                desktopMode: browser.desktopModeEnabled,
                                 store: browser,
                                 onCompletedRefresh: onTransferQueued
                             )
@@ -123,7 +142,7 @@ struct BrowserView: View {
                     .padding(.top, 6)
 
                     // Bottom navigation toolbar
-                    HStack(spacing: 20) {
+                    HStack(spacing: 16) {
                         Button {
                             browser.webViews[browser.activeTabID]?.goBack()
                         } label: {
@@ -139,6 +158,21 @@ struct BrowserView: View {
                         .disabled(!browser.canGoForward)
 
                         Spacer()
+
+                        Button {
+                            showingMediaSheet = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "play.square.stack.fill")
+                                Text(mediaCount > 0 ? "Media (\(mediaCount))" : "Media")
+                                    .font(tokens.telemetryFont(size: 11, weight: .bold))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(mediaCount > 0 ? tokens.accent : tokens.surfaceElevated)
+                            .foregroundStyle(mediaCount > 0 ? (tokens.isLight ? Color.white : Color.black) : tokens.textSecondary)
+                            .clipShape(Capsule())
+                        }
 
                         Button {
                             showingLibrarySheet = true
@@ -157,14 +191,14 @@ struct BrowserView: View {
                         }
 
                         Button {
-                            browser.addTab()
+                            showingAdvancedSheet = true
                         } label: {
-                            Image(systemName: "plus.square")
+                            Image(systemName: "ellipsis.circle")
                         }
                     }
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(tokens.textPrimary)
-                    .padding(.horizontal, 20)
+                    .padding(.horizontal, 16)
                     .padding(.vertical, 10)
                     .background(tokens.surface)
                 }
@@ -187,6 +221,71 @@ struct BrowserView: View {
             }
             .sheet(isPresented: $showingLibrarySheet) {
                 BrowserLibrarySheet(browser: browser)
+            }
+            .sheet(isPresented: $showingMediaSheet) {
+                DetectedMediaSheet(
+                    browser: browser,
+                    onPlayMedia: { media in
+                        showingMediaSheet = false
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 200_000_000)
+                            browser.openInCustomPlayer(
+                                urlString: media.urlString,
+                                title: media.title,
+                                isHLS: media.isHLS,
+                                isAudio: media.isAudio,
+                                referrer: media.referrerURL
+                            )
+                        }
+                    },
+                    onDownloadMedia: { media in
+                        coordinator.addInput(
+                            media.urlString,
+                            expectedSHA256: nil,
+                            boostEnabled: settings.dualBoostByDefault,
+                            customFilename: media.isHLS ? "\(media.title).mp4" : nil,
+                            referrerURL: media.referrerURL
+                        )
+                        showingMediaSheet = false
+                        onTransferQueued()
+                    }
+                )
+            }
+            .sheet(item: $browser.activePlayerSource) { mediaSource in
+                CustomMediaPlayerSheet(
+                    source: mediaSource,
+                    onGoToDownloads: onTransferQueued
+                )
+            }
+            .sheet(isPresented: $showingAdvancedSheet) {
+                BrowserAdvancedSheet(
+                    browser: browser,
+                    onOpenFileGrabber: {
+                        showingAdvancedSheet = false
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 300_000_000)
+                            showingFileGrabberSheet = true
+                        }
+                    }
+                )
+            }
+            .sheet(isPresented: $showingFileGrabberSheet) {
+                FileGrabberSheet(
+                    browser: browser,
+                    onQueueLinks: { selected in
+                        for item in selected {
+                            coordinator.addInput(
+                                item.urlString,
+                                expectedSHA256: nil,
+                                boostEnabled: settings.dualBoostByDefault,
+                                customFilename: item.filename,
+                                referrerURL: item.referrerURL
+                            )
+                        }
+                        showingFileGrabberSheet = false
+                        onTransferQueued()
+                    }
+                )
             }
             .sheet(item: $browser.pendingPrompt) { prompt in
                 DownloadConfirmSheet(
@@ -232,7 +331,506 @@ private struct ShareActivitySheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
-// MARK: - Normal Pre-Download Info Popup (Req #3, #6, #7)
+// MARK: - Caught Music / Video / HLS Media Sheet (Req #2)
+
+private struct DetectedMediaSheet: View {
+    @ObservedObject var browser: BoltBrowserStore
+    let onPlayMedia: (DetectedMediaItem) -> Void
+    let onDownloadMedia: (DetectedMediaItem) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var themeManager: ThemeManager
+
+    var body: some View {
+        let tokens = themeManager.tokens
+        let items = browser.activeDetectedMedia
+
+        NavigationStack {
+            ZStack {
+                tokens.background.ignoresSafeArea()
+
+                if items.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "play.slash.fill")
+                            .font(.system(size: 38))
+                            .foregroundStyle(tokens.textSecondary)
+                        Text("No Media Streams Caught Yet")
+                            .font(.headline)
+                            .foregroundStyle(tokens.textPrimary)
+                        Text("Play a video or audio track on the webpage — Bolt automatically detects HLS (.m3u8), MP4, and audio links and converts HLS to MP4.")
+                            .font(.caption)
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(tokens.textSecondary)
+                    }
+                    .padding(28)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 10) {
+                            ForEach(items) { media in
+                                let desc = FileTypeHelper.describe(
+                                    filename: media.isHLS ? "\(media.title).mp4" : media.urlString
+                                )
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: media.isAudio ? "music.note" : desc.systemImage)
+                                            .font(.title3)
+                                            .foregroundStyle(media.isAudio ? Color(hex: 0xEC4899) : desc.tint)
+                                            .frame(width: 34, height: 34)
+                                            .background((media.isAudio ? Color(hex: 0xEC4899) : desc.tint).opacity(0.15))
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(media.title)
+                                                .font(.subheadline.weight(.bold))
+                                                .foregroundStyle(tokens.textPrimary)
+                                                .lineLimit(2)
+
+                                            HStack(spacing: 6) {
+                                                Text(media.isHLS ? "HLS → MP4" : (media.isAudio ? "AUDIO" : "VIDEO"))
+                                                    .font(.system(size: 9, weight: .black))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(tokens.accent.opacity(0.18))
+                                                    .foregroundStyle(tokens.accent)
+                                                    .clipShape(Capsule())
+
+                                                Text(URL(string: media.urlString)?.host ?? "")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(tokens.textSecondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        Spacer()
+                                    }
+
+                                    Text(media.urlString)
+                                        .font(tokens.telemetryFont(size: 10, weight: .regular))
+                                        .foregroundStyle(tokens.textSecondary)
+                                        .lineLimit(2)
+
+                                    HStack(spacing: 8) {
+                                        Button {
+                                            UIPasteboard.general.string = media.urlString
+                                        } label: {
+                                            Label("Copy", systemImage: "doc.on.doc")
+                                                .font(.caption.weight(.semibold))
+                                        }
+                                        .buttonStyle(.bordered)
+
+                                        Spacer()
+
+                                        Button {
+                                            onPlayMedia(media)
+                                        } label: {
+                                            Label("Play", systemImage: "play.fill")
+                                                .font(.caption.weight(.bold))
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .tint(tokens.accent)
+
+                                        Button {
+                                            onDownloadMedia(media)
+                                        } label: {
+                                            Label(media.isHLS ? "Download MP4" : "Download", systemImage: "arrow.down.circle.fill")
+                                                .font(.caption.weight(.bold))
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(tokens.accent)
+                                    }
+                                }
+                                .padding(12)
+                                .boltCard(tokens)
+                            }
+                        }
+                        .padding(16)
+                    }
+                }
+            }
+            .navigationTitle("Detected Media (\(items.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Browser Advanced Options Sheet (Req #1, #3)
+
+private struct BrowserAdvancedSheet: View {
+    @ObservedObject var browser: BoltBrowserStore
+    let onOpenFileGrabber: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var themeManager: ThemeManager
+    @EnvironmentObject private var settings: AppSettings
+
+    var body: some View {
+        let tokens = themeManager.tokens
+
+        NavigationStack {
+            ZStack {
+                tokens.background.ignoresSafeArea()
+
+                ScrollView {
+                    VStack(spacing: 14) {
+                        // File Grabber Card
+                        Button(action: onOpenFileGrabber) {
+                            HStack(spacing: 12) {
+                                Image(systemName: "tray.and.arrow.down.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(tokens.accent)
+                                    .frame(width: 42, height: 42)
+                                    .background(tokens.accent.opacity(0.15))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("File Grabber")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(tokens.textPrimary)
+                                    Text("Scan current page or any URL for videos, audio, archives, apps, and documents")
+                                        .font(.caption)
+                                        .foregroundStyle(tokens.textSecondary)
+                                        .multilineTextAlignment(.leading)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .foregroundStyle(tokens.textSecondary)
+                            }
+                            .padding(14)
+                            .boltCard(tokens)
+                        }
+
+                        // AdBlocker Control Card
+                        VStack(alignment: .leading, spacing: 10) {
+                            Toggle(isOn: $settings.adGuardEnabled) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Label("Powerful AdBlocker & Popup Shield", systemImage: "shield.checkered")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(tokens.textPrimary)
+                                    Text(settings.adGuardEnabled
+                                         ? "Active · Blocked \(browser.activeBlockedAdsCount) popups/ads on this tab"
+                                         : "Off · Browsing as normal standard browser")
+                                        .font(.caption)
+                                        .foregroundStyle(tokens.textSecondary)
+                                }
+                            }
+                            .tint(tokens.success)
+                            .onChange(of: settings.adGuardEnabled) { _, _ in
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 150_000_000)
+                                    browser.webViews[browser.activeTabID]?.reload()
+                                }
+                            }
+
+                            Divider().overlay(tokens.border)
+
+                            Toggle(isOn: $browser.desktopModeEnabled) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Label("Request Desktop Site", systemImage: "desktopcomputer")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(tokens.textPrimary)
+                                    Text("Use macOS Safari user-agent for desktop download links")
+                                        .font(.caption)
+                                        .foregroundStyle(tokens.textSecondary)
+                                }
+                            }
+                            .tint(tokens.accent)
+                            .onChange(of: browser.desktopModeEnabled) { _, _ in
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 150_000_000)
+                                    browser.webViews[browser.activeTabID]?.reload()
+                                }
+                            }
+
+                            Divider().overlay(tokens.border)
+
+                            Toggle(isOn: $browser.autoOpenVideoInCustomPlayer) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Label("Custom In-App Video Player", systemImage: "play.rectangle.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(tokens.textPrimary)
+                                    Text("Auto-open webpage videos in Bolt's player with direct HLS → MP4 download button")
+                                        .font(.caption)
+                                        .foregroundStyle(tokens.textSecondary)
+                                }
+                            }
+                            .tint(tokens.accent)
+                        }
+                        .padding(14)
+                        .boltCard(tokens)
+
+                        // Tab & Cache Actions
+                        VStack(spacing: 10) {
+                            Button {
+                                browser.addTab()
+                                dismiss()
+                            } label: {
+                                Label("Open New Tab", systemImage: "plus.square")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.bordered)
+
+                            Button(role: .destructive) {
+                                let types = WKWebsiteDataStore.allWebsiteDataTypes()
+                                WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) {
+                                    Task { @MainActor in
+                                        browser.webViews[browser.activeTabID]?.reload()
+                                    }
+                                }
+                                dismiss()
+                            } label: {
+                                Label("Clear Browser Cache & Cookies", systemImage: "trash")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        .padding(14)
+                        .boltCard(tokens)
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("Advanced Options")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - File Grabber Sheet (Req #3)
+
+private enum GrabberFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case media = "Media"
+    case appsArchives = "Apps/Zip"
+    case docs = "Docs"
+    case images = "Images"
+    case torrents = "Torrents"
+    var id: String { rawValue }
+}
+
+private struct FileGrabberSheet: View {
+    @ObservedObject var browser: BoltBrowserStore
+    let onQueueLinks: ([GrabbedPageLink]) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var themeManager: ThemeManager
+
+    @State private var scanURLInput: String = ""
+    @State private var grabbed: [GrabbedPageLink] = []
+    @State private var selectedIDs: Set<UUID> = []
+    @State private var filter: GrabberFilter = .all
+    @State private var searchQuery: String = ""
+    @State private var isScanning = true
+
+    private var visibleLinks: [GrabbedPageLink] {
+        let byCat = grabbed.filter { item in
+            switch filter {
+            case .all: return true
+            case .media: return item.category == .video || item.category == .music || item.isHLS
+            case .appsArchives: return item.category == .apps || item.category == .archives || item.category == .diskImages
+            case .docs: return item.category == .documents
+            case .images: return item.category == .images
+            case .torrents: return item.category == .torrents
+            }
+        }
+        if searchQuery.isEmpty { return byCat }
+        return byCat.filter {
+            $0.filename.localizedCaseInsensitiveContains(searchQuery) ||
+            $0.urlString.localizedCaseInsensitiveContains(searchQuery)
+        }
+    }
+
+    var body: some View {
+        let tokens = themeManager.tokens
+
+        NavigationStack {
+            ZStack {
+                tokens.background.ignoresSafeArea()
+
+                VStack(spacing: 10) {
+                    // Custom URL scan bar
+                    HStack(spacing: 8) {
+                        TextField("Scan current page or paste URL...", text: $scanURLInput)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(tokens.telemetryFont(size: 12, weight: .regular))
+                            .foregroundStyle(tokens.textPrimary)
+                            .padding(9)
+                            .boltCard(tokens, elevated: true)
+
+                        Button("Scan") {
+                            Task { await scanRemote(scanURLInput) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(tokens.accent)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(GrabberFilter.allCases) { f in
+                                let active = filter == f
+                                Button {
+                                    filter = f
+                                } label: {
+                                    Text(f.rawValue)
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(active ? tokens.accent : tokens.surface)
+                                        .foregroundStyle(active ? (tokens.isLight ? .white : .black) : tokens.textSecondary)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+
+                    if isScanning {
+                        Spacer()
+                        ProgressView("Scanning page for downloadable files & media...")
+                            .tint(tokens.accent)
+                        Spacer()
+                    } else if visibleLinks.isEmpty {
+                        Spacer()
+                        VStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.title)
+                                .foregroundStyle(tokens.textSecondary)
+                            Text("No matching files found")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(tokens.textPrimary)
+                        }
+                        Spacer()
+                    } else {
+                        HStack {
+                            let allVisibleSelected = visibleLinks.allSatisfy { selectedIDs.contains($0.id) }
+                            Button {
+                                if allVisibleSelected {
+                                    for item in visibleLinks { selectedIDs.remove(item.id) }
+                                } else {
+                                    for item in visibleLinks { selectedIDs.insert(item.id) }
+                                }
+                            } label: {
+                                Label(allVisibleSelected ? "Deselect Visible" : "Select All (\(visibleLinks.count))",
+                                      systemImage: allVisibleSelected ? "checkmark.square.fill" : "square")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(tokens.accent)
+                            }
+                            Spacer()
+                            Text("\(selectedIDs.count) selected")
+                                .font(tokens.telemetryFont(size: 11, weight: .semibold))
+                                .foregroundStyle(tokens.textSecondary)
+                        }
+                        .padding(.horizontal, 18)
+
+                        ScrollView {
+                            LazyVStack(spacing: 8) {
+                                ForEach(visibleLinks) { link in
+                                    let checked = selectedIDs.contains(link.id)
+                                    let desc = FileTypeHelper.describe(filename: link.filename, isTorrent: link.category == .torrents)
+                                    Button {
+                                        if checked { selectedIDs.remove(link.id) } else { selectedIDs.insert(link.id) }
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                                                .foregroundStyle(checked ? tokens.accent : tokens.textSecondary)
+
+                                            Image(systemName: desc.systemImage)
+                                                .foregroundStyle(desc.tint)
+                                                .frame(width: 24)
+
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                HStack(spacing: 5) {
+                                                    Text(link.filename)
+                                                        .font(.caption.weight(.bold))
+                                                        .foregroundStyle(tokens.textPrimary)
+                                                        .lineLimit(1)
+                                                    if link.isHLS {
+                                                        Text("HLS→MP4")
+                                                            .font(.system(size: 8, weight: .black))
+                                                            .padding(.horizontal, 5)
+                                                            .padding(.vertical, 1)
+                                                            .background(tokens.accent.opacity(0.2))
+                                                            .foregroundStyle(tokens.accent)
+                                                            .clipShape(Capsule())
+                                                    }
+                                                }
+                                                Text(link.urlString)
+                                                    .font(tokens.telemetryFont(size: 10, weight: .regular))
+                                                    .foregroundStyle(tokens.textSecondary)
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer()
+                                        }
+                                        .padding(10)
+                                        .boltCard(tokens, elevated: checked)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        }
+
+                        Button {
+                            let chosen = grabbed.filter { selectedIDs.contains($0.id) }
+                            onQueueLinks(chosen)
+                        } label: {
+                            HStack {
+                                Image(systemName: "arrow.down.circle.fill")
+                                Text("Queue Selected (\(selectedIDs.count))")
+                                    .fontWeight(.bold)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(selectedIDs.isEmpty ? tokens.textSecondary.opacity(0.3) : tokens.accent)
+                            .foregroundStyle(tokens.isLight ? .white : .black)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .disabled(selectedIDs.isEmpty)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 12)
+                    }
+                }
+            }
+            .searchable(text: $searchQuery, prompt: "Filter grabbed files")
+            .navigationTitle("File Grabber")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+            .task {
+                scanURLInput = browser.activeTab?.urlString ?? ""
+                await scanActiveTab()
+            }
+        }
+    }
+
+    private func scanActiveTab() async {
+        isScanning = true
+        grabbed = await browser.grabLinksFromActivePage()
+        selectedIDs.removeAll()
+        isScanning = false
+    }
+
+    private func scanRemote(_ urlString: String) async {
+        isScanning = true
+        grabbed = await browser.grabLinksFromRemoteURL(urlString)
+        selectedIDs.removeAll()
+        isScanning = false
+    }
+}
+
+// MARK: - Normal Pre-Download Info Popup
 
 private struct DownloadConfirmSheet: View {
     let initialPrompt: InterceptedDownloadPrompt
@@ -293,13 +891,12 @@ private struct DownloadConfirmSheet: View {
                         .padding(14)
                         .boltCard(tokens)
 
-                        // Metadata details
                         VStack(spacing: 10) {
                             infoRow(
                                 label: "File Size",
                                 value: prompt.isProbing
                                     ? "Checking server..."
-                                    : (prompt.totalBytes > 0 ? ByteCountFormatter.string(fromByteCount: prompt.totalBytes, countStyle: .file) : "Unknown"),
+                                    : (prompt.totalBytes > 0 ? ByteCountFormatter.string(fromByteCount: prompt.totalBytes, countStyle: .file) : "Stream / Unknown"),
                                 tokens: tokens
                             )
                             infoRow(
@@ -402,14 +999,14 @@ private struct DownloadConfirmSheet: View {
     }
 }
 
-// MARK: - Bookmarks & History Library Sheet (Req #11)
+// MARK: - Bookmarks & History Library Sheet
 
 private struct BrowserLibrarySheet: View {
     @ObservedObject var browser: BoltBrowserStore
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var themeManager: ThemeManager
 
-    @State private var section = 0 // 0 = Bookmarks, 1 = History
+    @State private var section = 0
     @State private var query = ""
 
     var body: some View {
@@ -593,14 +1190,29 @@ private struct BrowserTabsSheet: View {
     }
 }
 
-// MARK: - WKWebView Container + Long-Press Link Context Menu (Req #12)
+// MARK: - Weak WKScriptMessageHandler Wrapper
+
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WKScriptMessageHandler?
+    init(delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+    }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+// MARK: - WKWebView Container (AdBlock Switch, Media Sniffer, Link Context Menu)
 
 private struct BoltWebViewContainer: UIViewRepresentable {
     let tabID: UUID
     let initialURLString: String
     let adGuardEnabled: Bool
+    let desktopMode: Bool
     @ObservedObject var store: BoltBrowserStore
     let onCompletedRefresh: () -> Void
+
+    private static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
 
     func makeCoordinator() -> Coordinator {
         Coordinator(store: store, onCompletedRefresh: onCompletedRefresh)
@@ -616,13 +1228,38 @@ private struct BoltWebViewContainer: UIViewRepresentable {
 
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
+        let ucc = config.userContentController
+        let weakHandler = WeakScriptMessageHandler(delegate: context.coordinator)
+        ucc.add(weakHandler, name: "boltMediaSniffer")
+        ucc.add(weakHandler, name: "boltAdBlock")
+
+        let snifferScript = WKUserScript(
+            source: BoltBrowserStore.mediaSnifferScriptSource,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
+        ucc.addUserScript(snifferScript)
+
+        if adGuardEnabled {
+            let antiPopup = WKUserScript(
+                source: AdGuardRuleCompiler.antiPopupScriptSource,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false
+            )
+            ucc.addUserScript(antiPopup)
+        }
+
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsLinkPreview = true
+        webView.customUserAgent = desktopMode ? Self.desktopUA : nil
+
         context.coordinator.tabID = tabID
         context.coordinator.appliedAdGuardState = adGuardEnabled
+        context.coordinator.appliedDesktopMode = desktopMode
+        context.coordinator.adGuardEnabled = adGuardEnabled
         store.webViews[tabID] = webView
 
         Task {
@@ -637,38 +1274,108 @@ private struct BoltWebViewContainer: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.adGuardEnabled = adGuardEnabled
+
+        if context.coordinator.appliedDesktopMode != desktopMode {
+            context.coordinator.appliedDesktopMode = desktopMode
+            uiView.customUserAgent = desktopMode ? Self.desktopUA : nil
+        }
+
         if context.coordinator.appliedAdGuardState != adGuardEnabled {
             context.coordinator.appliedAdGuardState = adGuardEnabled
-            Task {
-                let controller = uiView.configuration.userContentController
-                controller.removeAllContentRuleLists()
-                if adGuardEnabled, let list = await AdGuardRuleCompiler.shared.loadRuleList() {
-                    controller.add(list)
+            let ucc = uiView.configuration.userContentController
+            ucc.removeAllUserScripts()
+            ucc.removeAllContentRuleLists()
+
+            let snifferScript = WKUserScript(
+                source: BoltBrowserStore.mediaSnifferScriptSource,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false
+            )
+            ucc.addUserScript(snifferScript)
+
+            if adGuardEnabled {
+                let antiPopup = WKUserScript(
+                    source: AdGuardRuleCompiler.antiPopupScriptSource,
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: false
+                )
+                ucc.addUserScript(antiPopup)
+                Task {
+                    if let list = await AdGuardRuleCompiler.shared.loadRuleList() {
+                        ucc.add(list)
+                    }
                 }
             }
         }
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         let store: BoltBrowserStore
         let onCompletedRefresh: () -> Void
         var tabID: UUID = UUID()
         var appliedAdGuardState: Bool?
+        var appliedDesktopMode: Bool?
+        var adGuardEnabled: Bool = true
 
         init(store: BoltBrowserStore, onCompletedRefresh: @escaping () -> Void) {
             self.store = store
             self.onCompletedRefresh = onCompletedRefresh
         }
 
-        // Open target="_blank" links in active WebView cleanly
-        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-            if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-                webView.load(URLRequest(url: url))
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard let body = message.body as? [String: Any] else { return }
+            if message.name == "boltAdBlock" {
+                Task { @MainActor in
+                    self.store.recordBlockedAd(tabID: self.tabID)
+                }
+            } else if message.name == "boltMediaSniffer", let urlStr = body["url"] as? String {
+                let event = body["event"] as? String ?? "detected"
+                let isHLS = body["isHLS"] as? Bool ?? false
+                let isAudio = body["isAudio"] as? Bool ?? false
+                let title = body["title"] as? String
+                Task { @MainActor in
+                    let ref = self.store.webViews[self.tabID]?.url?.absoluteString
+                    self.store.recordDetectedMedia(
+                        tabID: self.tabID,
+                        urlString: urlStr,
+                        title: title,
+                        isHLS: isHLS,
+                        isAudio: isAudio,
+                        referrer: ref
+                    )
+                    if event == "playInCustomPlayer" {
+                        self.store.openInCustomPlayer(
+                            urlString: urlStr,
+                            title: title,
+                            isHLS: isHLS,
+                            isAudio: isAudio,
+                            referrer: ref,
+                            isAutoTrigger: true
+                        )
+                    }
+                }
             }
+        }
+
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            guard navigationAction.targetFrame == nil, let url = navigationAction.request.url else {
+                return nil
+            }
+            if adGuardEnabled {
+                let currentHost = webView.url?.host?.lowercased()
+                let targetHost = url.host?.lowercased()
+                if AdGuardRuleCompiler.isLikelyAdURL(url) || (currentHost != nil && targetHost != nil && currentHost != targetHost && url.scheme?.lowercased() != "magnet") {
+                    Task { @MainActor in
+                        self.store.recordBlockedAd(tabID: self.tabID)
+                    }
+                    return nil
+                }
+            }
+            webView.load(URLRequest(url: url))
             return nil
         }
 
-        // Long-press link menu (Copy Link, Open in New Tab, Download Link, Bookmark, Share)
         func webView(
             _ webView: WKWebView,
             contextMenuConfigurationForElement elementInfo: WKContextMenuElementInfo,
@@ -723,6 +1430,14 @@ private struct BoltWebViewContainer: UIViewRepresentable {
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             guard let url = navigationAction.request.url else {
                 decisionHandler(.allow)
+                return
+            }
+
+            if adGuardEnabled && navigationAction.targetFrame?.isMainFrame == true && AdGuardRuleCompiler.isLikelyAdURL(url) {
+                Task { @MainActor in
+                    self.store.recordBlockedAd(tabID: self.tabID)
+                }
+                decisionHandler(.cancel)
                 return
             }
 
@@ -786,7 +1501,7 @@ private struct BoltWebViewContainer: UIViewRepresentable {
     }
 }
 
-// MARK: - Auto-Selecting URL TextField with Cut/Copy/Paste/Share Edit Menu (Req #4)
+// MARK: - Auto-Selecting URL TextField with Cut/Copy/Paste/Share Edit Menu
 
 private struct SelectableURLTextField: UIViewRepresentable {
     @Binding var text: String

@@ -400,6 +400,14 @@ private struct TransferCardView: View {
                                 .background(tokens.accent.opacity(0.18))
                                 .foregroundStyle(tokens.accent)
                                 .clipShape(Capsule())
+                        } else if item.kind == .hlsVideo {
+                            Text("HLS → MP4")
+                                .font(.system(size: 9, weight: .black))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(tokens.accent.opacity(0.18))
+                                .foregroundStyle(tokens.accent)
+                                .clipShape(Capsule())
                         }
                         if let shaBadge = item.sha256Status.displayBadge {
                             Text(shaBadge)
@@ -425,7 +433,7 @@ private struct TransferCardView: View {
                             Label("Resume", systemImage: "play.fill")
                         }
                     }
-                    if item.kind == .httpBoost && (item.state == .paused || item.state == .failed) {
+                    if (item.kind == .httpBoost || item.kind == .hlsVideo) && (item.state == .paused || item.state == .failed) {
                         Button(action: onUpdateExpiredLinkDirect) {
                             Label("Refresh Link (Paste URL)", systemImage: "link.badge.plus")
                         }
@@ -479,6 +487,10 @@ private struct TransferCardView: View {
                         Text("W \(settings.speedUnit.format(bytesPerSec: item.wifiBytesPerSec)) · C \(settings.speedUnit.format(bytesPerSec: item.cellularBytesPerSec))")
                             .font(tokens.telemetryFont(size: 11, weight: .bold))
                             .foregroundStyle(tokens.accent)
+                    } else if item.kind == .hlsVideo {
+                        Text("\(settings.speedUnit.format(bytesPerSec: item.wifiBytesPerSec)) · \(item.hlsStatusText ?? "HLS")")
+                            .font(tokens.telemetryFont(size: 11, weight: .bold))
+                            .foregroundStyle(tokens.accent)
                     } else if let st = item.torrentStats {
                         Text("\(settings.speedUnit.format(bytesPerSec: item.wifiBytesPerSec)) · \(st.peersConnected)p/\(st.seedsConnected)s")
                             .font(tokens.telemetryFont(size: 11, weight: .bold))
@@ -500,9 +512,16 @@ private struct TransferCardView: View {
                     }
                     return item.state == .completed ? "Finished" : "ETA --:--"
                 }()
-                let partsInfo = item.kind == .httpBoost
-                    ? "\(max(1, item.chunks.count > 0 ? item.chunks.count : item.partsTargetCount)) parts · \(item.activeWifiConnections)W/\(item.activeCellularConnections)C"
-                    : "Torrent · \(item.torrentStats?.files.count ?? 0) files"
+                let partsInfo: String = {
+                    switch item.kind {
+                    case .httpBoost:
+                        return "\(max(1, item.chunks.count > 0 ? item.chunks.count : item.partsTargetCount)) parts · \(item.activeWifiConnections)W/\(item.activeCellularConnections)C"
+                    case .hlsVideo:
+                        return item.hlsStatusText ?? "HLS → MP4"
+                    case .torrent:
+                        return "Torrent · \(item.torrentStats?.files.count ?? 0) files"
+                    }
+                }()
 
                 HStack(spacing: 8) {
                     Label(elapsed, systemImage: "clock")

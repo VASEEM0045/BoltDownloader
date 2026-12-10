@@ -33,6 +33,7 @@ public enum BoltThemeID: String, CaseIterable, Identifiable, Codable {
                 id: self,
                 isLight: false,
                 prefersMonospaceTelemetry: false,
+                fontMultiplier: 1.0,
                 background: Color(hex: 0x000000),
                 surface: Color(hex: 0x0B0E14),
                 surfaceElevated: Color(hex: 0x131924),
@@ -52,6 +53,7 @@ public enum BoltThemeID: String, CaseIterable, Identifiable, Codable {
                 id: self,
                 isLight: true,
                 prefersMonospaceTelemetry: false,
+                fontMultiplier: 1.0,
                 background: Color(hex: 0xECEFF4),
                 surface: Color(hex: 0xFFFFFF),
                 surfaceElevated: Color(hex: 0xE5E9F0),
@@ -71,6 +73,7 @@ public enum BoltThemeID: String, CaseIterable, Identifiable, Codable {
                 id: self,
                 isLight: false,
                 prefersMonospaceTelemetry: false,
+                fontMultiplier: 1.0,
                 background: Color(hex: 0x090514),
                 surface: Color(hex: 0x130D26),
                 surfaceElevated: Color(hex: 0x1D1438),
@@ -90,6 +93,7 @@ public enum BoltThemeID: String, CaseIterable, Identifiable, Codable {
                 id: self,
                 isLight: false,
                 prefersMonospaceTelemetry: true,
+                fontMultiplier: 1.0,
                 background: Color(hex: 0x090704),
                 surface: Color(hex: 0x120E07),
                 surfaceElevated: Color(hex: 0x1B150A),
@@ -108,10 +112,38 @@ public enum BoltThemeID: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+public enum AppFontScale: String, CaseIterable, Codable, Identifiable {
+    case compact = "Compact"
+    case standard = "Standard"
+    case large = "Large"
+    case extraLarge = "XL"
+
+    public var id: String { rawValue }
+
+    public var multiplier: CGFloat {
+        switch self {
+        case .compact: return 0.88
+        case .standard: return 1.0
+        case .large: return 1.15
+        case .extraLarge: return 1.30
+        }
+    }
+
+    public var dynamicTypeSize: DynamicTypeSize {
+        switch self {
+        case .compact: return .small
+        case .standard: return .large
+        case .large: return .xLarge
+        case .extraLarge: return .xxLarge
+        }
+    }
+}
+
 public struct BoltThemeTokens {
     public let id: BoltThemeID
     public let isLight: Bool
     public let prefersMonospaceTelemetry: Bool
+    public let fontMultiplier: CGFloat
     public let background: Color
     public let surface: Color
     public let surfaceElevated: Color
@@ -129,10 +161,22 @@ public struct BoltThemeTokens {
     public var colorScheme: ColorScheme { isLight ? .light : .dark }
 
     public func telemetryFont(size: CGFloat, weight: Font.Weight = .semibold) -> Font {
+        let scaled = max(9, (size * fontMultiplier).rounded())
         if prefersMonospaceTelemetry {
-            return .system(size: size, weight: weight, design: .monospaced)
+            return .system(size: scaled, weight: weight, design: .monospaced)
         }
-        return .system(size: size, weight: weight, design: .rounded)
+        return .system(size: scaled, weight: weight, design: .rounded)
+    }
+
+    public func withFontMultiplier(_ mult: CGFloat) -> BoltThemeTokens {
+        BoltThemeTokens(
+            id: id, isLight: isLight, prefersMonospaceTelemetry: prefersMonospaceTelemetry,
+            fontMultiplier: mult,
+            background: background, surface: surface, surfaceElevated: surfaceElevated,
+            border: border, textPrimary: textPrimary, textSecondary: textSecondary,
+            accent: accent, wifiAccent: wifiAccent, cellularAccent: cellularAccent,
+            success: success, warning: warning, danger: danger, cardCornerRadius: cardCornerRadius
+        )
     }
 }
 
@@ -140,6 +184,7 @@ public struct BoltThemeTokens {
 public final class ThemeManager: ObservableObject {
     public static let shared = ThemeManager()
     private static let storageKey = "bolt.selectedTheme"
+    private static let fontScaleKey = "bolt.fontScale"
 
     @Published public var selectedTheme: BoltThemeID {
         didSet {
@@ -148,15 +193,32 @@ public final class ThemeManager: ObservableObject {
         }
     }
 
-    public var tokens: BoltThemeTokens { selectedTheme.tokens }
+    @Published public var fontScale: AppFontScale {
+        didSet {
+            UserDefaults(suiteName: BoltConstants.appGroupID)?.set(fontScale.rawValue, forKey: Self.fontScaleKey)
+            UserDefaults.standard.set(fontScale.rawValue, forKey: Self.fontScaleKey)
+        }
+    }
+
+    public var tokens: BoltThemeTokens {
+        selectedTheme.tokens.withFontMultiplier(fontScale.multiplier)
+    }
 
     private init() {
-        let suiteRaw = UserDefaults(suiteName: BoltConstants.appGroupID)?.string(forKey: Self.storageKey)
+        let suite = UserDefaults(suiteName: BoltConstants.appGroupID)
+        let suiteRaw = suite?.string(forKey: Self.storageKey)
         let stdRaw = UserDefaults.standard.string(forKey: Self.storageKey)
         if let raw = suiteRaw ?? stdRaw, let theme = BoltThemeID(rawValue: raw) {
             self.selectedTheme = theme
         } else {
             self.selectedTheme = .amoledMidnight
+        }
+
+        let scaleRaw = suite?.string(forKey: Self.fontScaleKey) ?? UserDefaults.standard.string(forKey: Self.fontScaleKey)
+        if let scaleRaw, let scale = AppFontScale(rawValue: scaleRaw) {
+            self.fontScale = scale
+        } else {
+            self.fontScale = .standard
         }
     }
 }
