@@ -3,10 +3,26 @@ import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @EnvironmentObject private var themeManager: ThemeManager
+    @EnvironmentObject private var coordinator: DownloadCoordinator
     @EnvironmentObject private var settings: AppSettings
     @State private var showingFolderPicker = false
+    @State private var copiedShortcutHint: String?
+    @State private var appCacheBytes: Int64 = 0
+    @State private var resumeTempBytes: Int64 = 0
+    @State private var isClearingCache = false
+    @State private var confirmingTempClear = false
 
     private let themeColumns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+
+    private var completedVaultCount: Int {
+        coordinator.items.filter { $0.state == .completed && $0.localRelativePath != nil }.count
+    }
+
+    private var completedVaultBytes: Int64 {
+        coordinator.items
+            .filter { $0.state == .completed && $0.localRelativePath != nil }
+            .reduce(0) { $0 + $1.totalBytes }
+    }
 
     var body: some View {
         let tokens = themeManager.tokens
@@ -17,6 +33,38 @@ struct SettingsView: View {
 
                 ScrollView {
                     VStack(spacing: 16) {
+                        // Vault Moved into Studio
+                        NavigationLink {
+                            VaultView(embedNavigationStack: false)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "externaldrive.fill.badge.checkmark")
+                                    .font(.title2)
+                                    .foregroundStyle(tokens.accent)
+                                    .frame(width: 44, height: 44)
+                                    .background(tokens.accent.opacity(0.15))
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("APFS Vault & USB Storage")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(tokens.textPrimary)
+                                    Text("\(completedVaultCount) file\(completedVaultCount == 1 ? "" : "s") · \(ByteCountFormatter.string(fromByteCount: completedVaultBytes, countStyle: .file)) · Play, Share & USB Export")
+                                        .font(.caption)
+                                        .foregroundStyle(tokens.textSecondary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                }
+
+                                Spacer()
+
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(tokens.textSecondary)
+                            }
+                            .padding(14)
+                            .boltCard(tokens)
+                        }
                         // Multi-Theme Studio
                         VStack(alignment: .leading, spacing: 12) {
                             Text("MULTI-THEME STUDIO")
@@ -129,22 +177,74 @@ struct SettingsView: View {
                                         .foregroundStyle(tokens.cellularAccent)
                                 }
                             }
+
+                            Divider().overlay(tokens.border)
+
+                            Toggle(isOn: $settings.disableTorrentSeedingPermanently) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Disable Torrent Seeding Permanently")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(tokens.textPrimary)
+                                    Text("Strict download-only rule: finished torrents immediately stop and never seed")
+                                        .font(.caption2)
+                                        .foregroundStyle(tokens.textSecondary)
+                                }
+                            }
+                            .tint(tokens.success)
+                            .onChange(of: settings.disableTorrentSeedingPermanently) { _, newValue in
+                                coordinator.setDisableTorrentSeeding(newValue)
+                            }
                         }
                         .padding(14)
                         .boltCard(tokens)
 
-                        // Browser, Integrity & USB Storage
+                        // Browser, User-Agent Spoofing & USB Storage
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("BROWSER, INTEGRITY & USB")
+                            Text("STRICT USER-AGENT & BROWSER TWEAKS")
                                 .font(.caption.weight(.bold))
                                 .tracking(1.0)
                                 .foregroundStyle(tokens.textSecondary)
 
-                            Toggle("AdGuard Content Blocker", isOn: $settings.adGuardEnabled)
+                            Toggle("Strict User-Agent Enforcement", isOn: $settings.strictUserAgentEnforcement)
                                 .tint(tokens.accent)
                                 .foregroundStyle(tokens.textPrimary)
 
-                            Toggle("Auto SHA-256 Check on Finish", isOn: $settings.autoVerifySHA256)
+                            Text("Enforces the selected User-Agent on Browser WebView, JS navigator properties, file probe, and HTTP download chunks.")
+                                .font(.caption2)
+                                .foregroundStyle(tokens.textSecondary)
+
+                            HStack {
+                                Text("Browser Identity")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(tokens.textPrimary)
+                                Spacer()
+                                Picker("Browser Identity", selection: $settings.userAgentPreset) {
+                                    ForEach(BrowserUserAgentPreset.allCases) { preset in
+                                        Text(preset.rawValue).tag(preset)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                            }
+
+                            if settings.userAgentPreset == .custom {
+                                TextField("Enter custom User-Agent string", text: $settings.customUserAgentString, axis: .vertical)
+                                    .lineLimit(2...4)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .font(tokens.telemetryFont(size: 11, weight: .regular))
+                                    .foregroundStyle(tokens.textPrimary)
+                                    .padding(10)
+                                    .boltCard(tokens, elevated: true)
+                            }
+
+                            Text(settings.effectiveUserAgent)
+                                .font(tokens.telemetryFont(size: 10, weight: .regular))
+                                .foregroundStyle(tokens.textSecondary)
+                                .lineLimit(2)
+
+                            Divider().overlay(tokens.border)
+
+                            Toggle("AdGuard Content Blocker", isOn: $settings.adGuardEnabled)
                                 .tint(tokens.accent)
                                 .foregroundStyle(tokens.textPrimary)
 
@@ -169,6 +269,110 @@ struct SettingsView: View {
                         .padding(14)
                         .boltCard(tokens)
 
+                        // iOS Shortcuts & URL Scheme API
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("IOS SHORTCUTS & URL SCHEME API")
+                                .font(.caption.weight(.bold))
+                                .tracking(1.0)
+                                .foregroundStyle(tokens.textSecondary)
+
+                            Text("Trigger Bolt from Apple Shortcuts (native AppIntents actions + URL scheme / x-callback-url):")
+                                .font(.caption2)
+                                .foregroundStyle(tokens.textSecondary)
+
+                            ForEach([
+                                ("Download URL", "bolt://download?url=https://example.com/file.zip&boost=true"),
+                                ("Open Browser", "bolt://browser?url=https://duckduckgo.com"),
+                                ("Pause All", "bolt://pause-all"),
+                                ("Resume All", "bolt://resume-all")
+                            ], id: \.0) { label, scheme in
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(label)
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(tokens.textPrimary)
+                                        Text(scheme)
+                                            .font(tokens.telemetryFont(size: 10, weight: .regular))
+                                            .foregroundStyle(tokens.textSecondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Button {
+                                        UIPasteboard.general.string = scheme
+                                        copiedShortcutHint = label
+                                    } label: {
+                                        Text(copiedShortcutHint == label ? "Copied" : "Copy")
+                                            .font(.caption2.weight(.bold))
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                        }
+                        .padding(14)
+                        .boltCard(tokens)
+
+                        // Clear App Cache & Resume Temp Data
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("STORAGE CACHE & RESUME TEMP DATA")
+                                .font(.caption.weight(.bold))
+                                .tracking(1.0)
+                                .foregroundStyle(tokens.textSecondary)
+
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("App & Browser Cache")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(tokens.textPrimary)
+                                    Text("\(ByteCountFormatter.string(fromByteCount: appCacheBytes, countStyle: .file)) · WebKit & HTTP cache")
+                                        .font(.caption2)
+                                        .foregroundStyle(tokens.textSecondary)
+                                }
+                                Spacer()
+                                Button {
+                                    isClearingCache = true
+                                    Task {
+                                        _ = await coordinator.clearAppCache()
+                                        refreshStorageStats()
+                                        isClearingCache = false
+                                    }
+                                } label: {
+                                    if isClearingCache {
+                                        ProgressView().scaleEffect(0.8)
+                                    } else {
+                                        Text("Clear Cache")
+                                            .font(.caption.weight(.bold))
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(tokens.accent)
+                                .disabled(isClearingCache)
+                            }
+
+                            Divider().overlay(tokens.border)
+
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Resume Temp Data")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(tokens.textPrimary)
+                                    Text("\(ByteCountFormatter.string(fromByteCount: resumeTempBytes, countStyle: .file)) · Partial chunks & .fastresume")
+                                        .font(.caption2)
+                                        .foregroundStyle(tokens.textSecondary)
+                                }
+                                Spacer()
+                                Button(role: .destructive) {
+                                    confirmingTempClear = true
+                                } label: {
+                                    Text("Clear Temp")
+                                        .font(.caption.weight(.bold))
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(tokens.danger)
+                            }
+                        }
+                        .padding(14)
+                        .boltCard(tokens)
+
                         Text("Bolt Downloader v1.0.0 · Strict iOS 17.0+ · TrollStore Build")
                             .font(tokens.telemetryFont(size: 11, weight: .medium))
                             .foregroundStyle(tokens.textSecondary)
@@ -179,6 +383,20 @@ struct SettingsView: View {
             }
             .navigationTitle("Theme Studio & Settings")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear { refreshStorageStats() }
+            .confirmationDialog(
+                "Clear Resume Temp Data?",
+                isPresented: $confirmingTempClear,
+                titleVisibility: .visible
+            ) {
+                Button("Clear Temp Data", role: .destructive) {
+                    _ = coordinator.clearResumeTempData()
+                    refreshStorageStats()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Deletes temporary partial chunks (.boltpart), HLS segments, and .fastresume metadata. Completed Vault files remain untouched.")
+            }
             .fileImporter(
                 isPresented: $showingFolderPicker,
                 allowedContentTypes: [.folder],
@@ -194,6 +412,12 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    private func refreshStorageStats() {
+        let diag = coordinator.cacheAndResumeTempSizes()
+        appCacheBytes = diag.cacheBytes
+        resumeTempBytes = diag.resumeTempBytes
     }
 
     private func themePreviewCard(_ themeID: BoltThemeID, activeTokens: BoltThemeTokens) -> some View {

@@ -1,5 +1,7 @@
 import Foundation
 import SwiftUI
+import UIKit
+import WebKit
 
 @MainActor
 public final class DownloadCoordinator: ObservableObject {
@@ -118,13 +120,83 @@ public final class DownloadCoordinator: ObservableObject {
             beginTorrentFilePreview(url: url)
             return
         }
-        if url.scheme?.lowercased() == BoltConstants.urlScheme {
-            if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-               let target = comps.queryItems?.first(where: { $0.name == "url" })?.value {
-                addInput(target, expectedSHA256: nil, boostEnabled: AppSettings.shared.dualBoostByDefault, referrerURL: nil)
+        guard url.scheme?.lowercased() == BoltConstants.urlScheme else { return }
+
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let queryMap: [String: String] = Dictionary(
+            (comps?.queryItems ?? []).compactMap { item in
+                guard let val = item.value else { return nil }
+                return (item.name.lowercased(), val)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        let action = (url.host ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))).lowercased()
+
+        switch action {
+        case "download", "add":
+            if let rawTarget = queryMap["url"], !rawTarget.isEmpty {
+                let filename = queryMap["filename"]?.nilIfBlank
+                let ref = queryMap["referrer"]?.nilIfBlank
+                let boostFlag: Bool = {
+                    if let b = queryMap["boost"]?.lowercased() {
+                        return b == "1" || b == "true" || b == "yes"
+                    }
+                    return AppSettings.shared.dualBoostByDefault
+                }()
+                addInput(
+                    rawTarget,
+                    expectedSHA256: nil,
+                    boostEnabled: boostFlag,
+                    customFilename: filename,
+                    referrerURL: ref
+                )
+                bannerMessage = "Shortcut queued download."
+            }
+        case "magnet", "torrent":
+            if let magnetOrTorrent = (queryMap["uri"] ?? queryMap["url"])?.nilIfBlank {
+                if magnetOrTorrent.lowercased().hasPrefix("magnet:") {
+                    beginMagnetPreview(magnetOrTorrent)
+                } else {
+                    addInput(magnetOrTorrent, expectedSHA256: nil, boostEnabled: AppSettings.shared.dualBoostByDefault)
+                }
+            }
+        case "browser", "open":
+            if let target = queryMap["url"]?.nilIfBlank {
+                requestedBrowserNavigationURL = target
+            }
+        case "pause-all", "pauseall":
+            pauseAllActive()
+            bannerMessage = "Paused all active transfers via Shortcuts."
+        case "resume-all", "resumeall":
+            resumeAllPaused()
+            bannerMessage = "Resumed paused transfers via Shortcuts."
+        default:
+            if let target = queryMap["url"]?.nilIfBlank {
+                addInput(target, expectedSHA256: nil, boostEnabled: AppSettings.shared.dualBoostByDefault, referrerURL: queryMap["referrer"]?.nilIfBlank)
             } else {
                 consumeSharedHandoffs()
             }
+        }
+
+        if let xSuccess = queryMap["x-success"]?.nilIfBlank, let callbackURL = URL(string: xSuccess) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                UIApplication.shared.open(callbackURL)
+            }
+        }
+    }
+
+    public func pauseAllActive() {
+        let targets = items.filter { $0.state == .downloading || $0.state == .queued || $0.state == .verifying }
+        for item in targets {
+            pause(id: item.id)
+        }
+    }
+
+    public func resumeAllPaused() {
+        let targets = items.filter { $0.state == .paused }
+        for item in targets {
+            resume(id: item.id)
         }
     }
 
@@ -278,7 +350,9 @@ public final class DownloadCoordinator: ObservableObject {
         customFilename: String? = nil,
         knownSize: Int64 = 0,
         supportsByteRanges: Bool = false,
-        referrerURL: String? = nil
+        referrerURL: String? = nil,
+        cookieHeader: String? = nil,
+        userAgent: String? = nil
     ) {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -301,6 +375,7 @@ public final class DownloadCoordinator: ObservableObject {
             title = StoragePaths.sanitizedFilename("\(stem.isEmpty ? "video" : stem).mp4")
         }
         let normalizedSHA = SHA256Verifier.normalize(expectedSHA256)
+        let resolvedUA = userAgent ?? AppSettings.shared.effectiveUserAgent
         let item = DownloadItem(
             title: title,
             sourceURL: trimmed,
@@ -311,7 +386,9 @@ public final class DownloadCoordinator: ObservableObject {
             totalBytes: knownSize,
             supportsByteRanges: isHLS ? true : supportsByteRanges,
             partsTargetCount: isHLS ? 4 : AppSettings.shared.downloadPartsCount,
-            expectedSHA256: normalizedSHA
+            expectedSHA256: normalizedSHA,
+            cookieHeader: cookieHeader,
+            userAgent: resolvedUA
         )
         items.insert(item, at: 0)
         savePersistedItems()
@@ -384,7 +461,9 @@ public final class DownloadCoordinator: ObservableObject {
             id: item.id,
             url: url,
             suggestedTitle: item.title,
-            referrerURL: item.referrerURL
+            referrerURL: item.referrerURL,
+            userAgent: item.userAgent ?? AppSettings.shared.effectiveUserAgent,
+            cookieHeader: item.cookieHeader
         )
         activeHLSJobs[item.id] = job
 
@@ -448,7 +527,10 @@ public final class DownloadCoordinator: ObservableObject {
             partsTargetCount: item.partsTargetCount > 0 ? item.partsTargetCount : settings.downloadPartsCount,
             wifiMaxStreams: settings.wifiParallelStreams,
             cellularMaxStreams: settings.cellularParallelStreams,
-            priorChunks: item.chunks
+            priorChunks: item.chunks,
+            userAgent: item.userAgent ?? settings.effectiveUserAgent,
+            referrerURL: item.referrerURL,
+            cookieHeader: item.cookieHeader
         )
         activeBoostJobs[item.id] = job
 
@@ -521,22 +603,6 @@ public final class DownloadCoordinator: ObservableObject {
             items[idx].cellularBytesPerSec = 0
             items[idx].activeWifiConnections = 0
             items[idx].activeCellularConnections = 0
-            items[idx].state = .verifying
-            savePersistedItems()
-
-            if AppSettings.shared.autoVerifySHA256 || items[idx].expectedSHA256 != nil {
-                let actual = try await SHA256Verifier.computeSHA256(for: destURL)
-                if let expected = items[idx].expectedSHA256 {
-                    if expected == actual {
-                        items[idx].sha256Status = .verified(actual)
-                    } else {
-                        items[idx].sha256Status = .mismatch(expected: expected, actual: actual)
-                    }
-                } else {
-                    items[idx].sha256Status = .computedOnly(actual)
-                }
-            }
-
             items[idx].state = .completed
             items[idx].updatedAt = Date()
             savePersistedItems()
@@ -623,11 +689,145 @@ public final class DownloadCoordinator: ObservableObject {
             savePersistedItems()
             scheduleQueuedHTTPDownloads()
         } else if let hash = items[idx].torrentStats?.infoHash {
+            if AppSettings.shared.disableTorrentSeedingPermanently && items[idx].state == .completed {
+                bannerMessage = "Torrent seeding is permanently disabled."
+                return
+            }
             torrentManager.resume(infoHash: hash)
             items[idx].state = .downloading
             items[idx].activeRunStartedAt = Date()
             savePersistedItems()
         }
+    }
+
+    public func setDisableTorrentSeeding(_ disabled: Bool) {
+        torrentManager.setDisableSeedingPermanently(disabled)
+        if disabled {
+            var changed = false
+            for idx in items.indices where items[idx].kind == .torrent && items[idx].state == .completed {
+                items[idx].wifiBytesPerSec = 0
+                items[idx].torrentStats?.uploadBytesPerSec = 0
+                items[idx].torrentStats?.stateString = "Completed (Seeding Off)"
+                changed = true
+            }
+            if changed { savePersistedItems() }
+        }
+    }
+
+    // MARK: - Studio Cache & Resume Temp Cleanup
+
+    public func cacheAndResumeTempSizes() -> (cacheBytes: Int64, resumeTempBytes: Int64) {
+        let fm = FileManager.default
+        let cacheURL = fm.urls(for: .cachesDirectory, in: .userDomainMask).first
+        let cachesSize = cacheURL.map { Self.directorySizeBytes(at: $0) } ?? 0
+        let tmpSize = Self.directorySizeBytes(at: fm.temporaryDirectory)
+        let urlCacheSize = Int64(URLCache.shared.currentDiskUsage)
+        let stagingSize = Self.directorySizeBytes(at: StoragePaths.stagingDirectory)
+        let resumeSize = Self.directorySizeBytes(at: StoragePaths.resumeDirectory)
+        return (cachesSize + tmpSize + urlCacheSize, stagingSize + resumeSize)
+    }
+
+    public func clearAppCache() async -> Int64 {
+        let before = cacheAndResumeTempSizes().cacheBytes
+        URLCache.shared.removeAllCachedResponses()
+
+        let fm = FileManager.default
+        if let tmpItems = try? fm.contentsOfDirectory(at: fm.temporaryDirectory, includingPropertiesForKeys: nil) {
+            for u in tmpItems {
+                try? fm.removeItem(at: u)
+            }
+        }
+        if let cacheURL = fm.urls(for: .cachesDirectory, in: .userDomainMask).first,
+           let cacheItems = try? fm.contentsOfDirectory(at: cacheURL, includingPropertiesForKeys: nil) {
+            for u in cacheItems {
+                try? fm.removeItem(at: u)
+            }
+        }
+
+        let cacheTypes: Set<String> = [
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeFetchCache,
+            WKWebsiteDataTypeOfflineWebApplicationCache
+        ]
+        await withCheckedContinuation { cont in
+            WKWebsiteDataStore.default().removeData(ofTypes: cacheTypes, modifiedSince: .distantPast) {
+                cont.resume()
+            }
+        }
+        bannerMessage = "Cleared App & Browser cache (\(ByteCountFormatter.string(fromByteCount: before, countStyle: .file)))."
+        return before
+    }
+
+    public func clearResumeTempData() -> Int64 {
+        let before = cacheAndResumeTempSizes().resumeTempBytes
+
+        for (id, job) in activeBoostJobs {
+            Task { await job.cancel() }
+            activeBoostTasks[id]?.cancel()
+        }
+        activeBoostJobs.removeAll()
+        activeBoostTasks.removeAll()
+
+        for (id, job) in activeHLSJobs {
+            Task { await job.cancel() }
+            activeHLSTasks[id]?.cancel()
+        }
+        activeHLSJobs.removeAll()
+        activeHLSTasks.removeAll()
+
+        let fm = FileManager.default
+        if let stagingItems = try? fm.contentsOfDirectory(at: StoragePaths.stagingDirectory, includingPropertiesForKeys: nil) {
+            for u in stagingItems {
+                try? fm.removeItem(at: u)
+            }
+        }
+        if let resumeItems = try? fm.contentsOfDirectory(at: StoragePaths.resumeDirectory, includingPropertiesForKeys: nil) {
+            for u in resumeItems {
+                try? fm.removeItem(at: u)
+            }
+        }
+
+        var didModify = false
+        for idx in items.indices {
+            if (items[idx].kind == .httpBoost || items[idx].kind == .hlsVideo) && items[idx].state != .completed {
+                closeElapsedWindow(at: idx)
+                items[idx].state = .paused
+                items[idx].receivedBytes = 0
+                items[idx].chunks = []
+                items[idx].wifiBytesPerSec = 0
+                items[idx].cellularBytesPerSec = 0
+                items[idx].activeWifiConnections = 0
+                items[idx].activeCellularConnections = 0
+                items[idx].updatedAt = Date()
+                didModify = true
+            }
+        }
+        if didModify {
+            savePersistedItems()
+        }
+        bannerMessage = "Cleared resume temp data (\(ByteCountFormatter.string(fromByteCount: before, countStyle: .file)))."
+        return before
+    }
+
+    private static func directorySizeBytes(at url: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            if let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+               values.isRegularFile == true,
+               let size = values.fileSize {
+                total += Int64(size)
+            }
+        }
+        return total
     }
 
     public func updateExpiredLink(id: UUID, newURL: String, referrerURL: String? = nil) {
@@ -643,37 +843,6 @@ public final class DownloadCoordinator: ObservableObject {
         items[idx].state = .queued
         savePersistedItems()
         scheduleQueuedHTTPDownloads()
-    }
-
-    public func verifySHA256(id: UUID, expectedHex: String?) {
-        guard let idx = items.firstIndex(where: { $0.id == id }),
-              let rel = items[idx].localRelativePath else { return }
-        let fileURL = StoragePaths.vaultURL(for: rel)
-        let normalizedExpected = SHA256Verifier.normalize(expectedHex) ?? items[idx].expectedSHA256
-        items[idx].expectedSHA256 = normalizedExpected
-        items[idx].sha256Status = .pending
-        savePersistedItems()
-
-        Task {
-            do {
-                let actual = try await SHA256Verifier.computeSHA256(for: fileURL)
-                await MainActor.run {
-                    guard let curIdx = self.items.firstIndex(where: { $0.id == id }) else { return }
-                    if let expected = normalizedExpected {
-                        self.items[curIdx].sha256Status = (expected == actual)
-                            ? .verified(actual)
-                            : .mismatch(expected: expected, actual: actual)
-                    } else {
-                        self.items[curIdx].sha256Status = .computedOnly(actual)
-                    }
-                    self.savePersistedItems()
-                }
-            } catch {
-                await MainActor.run {
-                    self.bannerMessage = "SHA-256 verification failed: \(error.localizedDescription)"
-                }
-            }
-        }
     }
 
     public func exportToUSB(id: UUID, bookmarkData: Data? = nil) {
@@ -864,5 +1033,12 @@ public final class DownloadCoordinator: ObservableObject {
         if didChange {
             savePersistedItems()
         }
+    }
+}
+
+private extension String {
+    var nilIfBlank: String? {
+        let t = trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
     }
 }

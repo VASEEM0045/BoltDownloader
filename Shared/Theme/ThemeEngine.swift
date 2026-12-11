@@ -113,28 +113,28 @@ public enum BoltThemeID: String, CaseIterable, Identifiable, Codable {
 }
 
 public enum AppFontScale: String, CaseIterable, Codable, Identifiable {
+    case extraSmall = "XS"
     case compact = "Compact"
     case standard = "Standard"
     case large = "Large"
-    case extraLarge = "XL"
 
     public var id: String { rawValue }
 
     public var multiplier: CGFloat {
         switch self {
+        case .extraSmall: return 0.78
         case .compact: return 0.88
         case .standard: return 1.0
         case .large: return 1.15
-        case .extraLarge: return 1.30
         }
     }
 
     public var dynamicTypeSize: DynamicTypeSize {
         switch self {
+        case .extraSmall: return .xSmall
         case .compact: return .small
         case .standard: return .large
         case .large: return .xLarge
-        case .extraLarge: return .xxLarge
         }
     }
 }

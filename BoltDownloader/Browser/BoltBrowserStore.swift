@@ -6,7 +6,7 @@ public struct BrowserTab: Identifiable, Codable, Equatable {
     public var title: String
     public var urlString: String
 
-    public init(id: UUID = UUID(), title: String = "New Tab", urlString: String = "https://duckduckgo.com") {
+    public init(id: UUID = UUID(), title: String = "New Tab", urlString: String = BoltBrowserStore.homeURLString) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -70,6 +70,8 @@ public struct InterceptedDownloadPrompt: Identifiable {
     public let id = UUID()
     public var urlString: String
     public var referrerURL: String?
+    public var cookieHeader: String?
+    public var userAgent: String?
     public var filename: String
     public var isMagnet: Bool
     public var isTorrentFile: Bool
@@ -82,6 +84,7 @@ public struct InterceptedDownloadPrompt: Identifiable {
 @MainActor
 public final class BoltBrowserStore: ObservableObject {
     public static let shared = BoltBrowserStore()
+    public static let homeURLString = "bolt://home"
 
     @Published public var tabs: [BrowserTab] = []
     @Published public var activeTabID: UUID
@@ -101,6 +104,7 @@ public final class BoltBrowserStore: ObservableObject {
     @Published public var desktopModeEnabled: Bool = false
     @Published public var autoOpenVideoInCustomPlayer: Bool = true
     @Published public var activePlayerSource: PlayableMediaSource?
+    @Published public var focusAddressBarTrigger: Int = 0
 
     public var webViews: [UUID: WKWebView] = [:]
     private let legacyTabsURL: URL
@@ -121,7 +125,7 @@ public final class BoltBrowserStore: ObservableObject {
             let loadedTabs = decoded.tabs.isEmpty ? [BrowserTab()] : decoded.tabs
             self.tabs = loadedTabs
             self.activeTabID = loadedTabs[0].id
-            self.addressText = loadedTabs[0].urlString
+            self.addressText = Self.displayAddress(for: loadedTabs[0].urlString)
             self.bookmarks = decoded.bookmarks
             self.history = decoded.history
         } else if let data = try? Data(contentsOf: legacyTabsURL),
@@ -129,13 +133,22 @@ public final class BoltBrowserStore: ObservableObject {
                   !decodedTabs.isEmpty {
             self.tabs = decodedTabs
             self.activeTabID = decodedTabs[0].id
-            self.addressText = decodedTabs[0].urlString
+            self.addressText = Self.displayAddress(for: decodedTabs[0].urlString)
         } else {
             let initial = BrowserTab()
             self.tabs = [initial]
             self.activeTabID = initial.id
-            self.addressText = initial.urlString
+            self.addressText = ""
         }
+    }
+
+    public static func displayAddress(for rawURL: String) -> String {
+        (rawURL == homeURLString || rawURL == "about:blank") ? "" : rawURL
+    }
+
+    public var isShowingHomePage: Bool {
+        let raw = activeTab?.urlString ?? ""
+        return raw.isEmpty || raw == Self.homeURLString || raw == "about:blank"
     }
 
     public var activeTab: BrowserTab? {
@@ -157,11 +170,11 @@ public final class BoltBrowserStore: ObservableObject {
         }
     }
 
-    public func addTab(urlString: String = "https://duckduckgo.com") {
+    public func addTab(urlString: String = BoltBrowserStore.homeURLString) {
         let tab = BrowserTab(title: "New Tab", urlString: urlString)
         tabs.append(tab)
         activeTabID = tab.id
-        addressText = urlString
+        addressText = Self.displayAddress(for: urlString)
         saveState()
     }
 
@@ -174,10 +187,10 @@ public final class BoltBrowserStore: ObservableObject {
             let fresh = BrowserTab()
             tabs = [fresh]
             activeTabID = fresh.id
-            addressText = fresh.urlString
+            addressText = ""
         } else if activeTabID == id, let first = tabs.first {
             activeTabID = first.id
-            addressText = first.urlString
+            addressText = Self.displayAddress(for: first.urlString)
         }
         saveState()
     }
@@ -185,7 +198,7 @@ public final class BoltBrowserStore: ObservableObject {
     public func selectTab(id: UUID) {
         activeTabID = id
         if let tab = tabs.first(where: { $0.id == id }) {
-            addressText = tab.urlString
+            addressText = Self.displayAddress(for: tab.urlString)
         }
         if let wv = webViews[id] {
             canGoBack = wv.canGoBack
@@ -198,6 +211,21 @@ public final class BoltBrowserStore: ObservableObject {
     public func navigate(to input: String) {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+
+        if trimmed == Self.homeURLString || trimmed == "about:blank" {
+            if let idx = tabs.firstIndex(where: { $0.id == activeTabID }) {
+                tabs[idx].urlString = Self.homeURLString
+                tabs[idx].title = "New Tab"
+                addressText = ""
+                saveState()
+            }
+            detectedMediaByTab[activeTabID] = []
+            blockedAdsCountByTab[activeTabID] = 0
+            if let blank = URL(string: "about:blank") {
+                webViews[activeTabID]?.load(URLRequest(url: blank))
+            }
+            return
+        }
 
         if trimmed.lowercased().hasPrefix("magnet:") {
             DownloadCoordinator.shared.beginMagnetPreview(trimmed)
@@ -226,20 +254,34 @@ public final class BoltBrowserStore: ObservableObject {
     }
 
     public func updateTabState(id: UUID, title: String?, url: String?, wv: WKWebView, recordHistory: Bool = false) {
+        let resolvedURL: String? = {
+            guard let url, !url.isEmpty else { return nil }
+            if url == "about:blank" && tabs.first(where: { $0.id == id })?.urlString == Self.homeURLString {
+                return Self.homeURLString
+            }
+            return url
+        }()
+
         if let idx = tabs.firstIndex(where: { $0.id == id }) {
-            if let title, !title.isEmpty { tabs[idx].title = title }
-            if let url, !url.isEmpty { tabs[idx].urlString = url }
+            if let title, !title.isEmpty, resolvedURL != Self.homeURLString {
+                tabs[idx].title = title
+            }
+            if let resolvedURL {
+                tabs[idx].urlString = resolvedURL
+            }
             saveState()
         }
         if id == activeTabID {
-            if let url, !url.isEmpty { addressText = url }
+            if let resolvedURL {
+                addressText = Self.displayAddress(for: resolvedURL)
+            }
             canGoBack = wv.canGoBack
             canGoForward = wv.canGoForward
             isLoading = wv.isLoading
             loadProgress = wv.estimatedProgress
         }
-        if recordHistory, let url, !url.isEmpty, url.hasPrefix("http") {
-            self.recordHistory(title: (title?.isEmpty == false) ? title! : url, urlString: url)
+        if recordHistory, let resolvedURL, resolvedURL.hasPrefix("http") {
+            self.recordHistory(title: (title?.isEmpty == false) ? title! : resolvedURL, urlString: resolvedURL)
         }
     }
 
@@ -269,6 +311,57 @@ public final class BoltBrowserStore: ObservableObject {
             at: 0
         )
         detectedMediaByTab[tabID] = list
+    }
+
+    public func rescanActivePageMedia() async {
+        let tabID = activeTabID
+        guard let wv = webViews[tabID] else { return }
+        let currentURL = wv.url?.absoluteString ?? activeTab?.urlString
+        let js = """
+        (function() {
+          const found = [];
+          const seen = new Set();
+          const mediaRe = /\\.(m3u8|mp4|m4a|mp3|aac|webm|mkv|mov|ogg|wav|flac)(\\?|#|$)/i;
+          function push(url, isAudioHint) {
+            if (!url || typeof url !== 'string') return;
+            try {
+              const abs = new URL(url, location.href).href;
+              if (!abs.startsWith('http') || seen.has(abs)) return;
+              const lower = abs.toLowerCase();
+              if (lower.endsWith('.ts') || lower.endsWith('.m4s')) return;
+              if (!mediaRe.test(abs) && !lower.includes('.m3u8')) return;
+              seen.add(abs);
+              const isHLS = lower.includes('.m3u8');
+              const isAudio = !!isAudioHint || /\\.(mp3|m4a|aac|ogg|wav|flac)(\\?|#|$)/i.test(abs);
+              found.push({ url: abs, isHLS: isHLS, isAudio: isAudio, title: document.title || '' });
+            } catch (e) {}
+          }
+          document.querySelectorAll('video, audio, source').forEach(el => {
+            const tag = el.tagName.toLowerCase();
+            if (el.closest('a[href]') && el.muted && el.loop) return;
+            push(el.currentSrc || el.src || el.getAttribute('src'), tag === 'audio');
+          });
+          if (window.performance && performance.getEntriesByType) {
+            performance.getEntriesByType('resource').forEach(r => push(r.name, false));
+          }
+          return found;
+        })();
+        """
+        guard let rawList = try? await wv.evaluateJavaScript(js) as? [[String: Any]] else { return }
+        for entry in rawList {
+            guard let urlStr = entry["url"] as? String else { continue }
+            let isHLS = entry["isHLS"] as? Bool ?? false
+            let isAudio = entry["isAudio"] as? Bool ?? false
+            let title = entry["title"] as? String
+            recordDetectedMedia(
+                tabID: tabID,
+                urlString: urlStr,
+                title: title,
+                isHLS: isHLS,
+                isAudio: isAudio,
+                referrer: currentURL
+            )
+        }
     }
 
     public func recordBlockedAd(tabID: UUID) {
@@ -502,9 +595,12 @@ public final class BoltBrowserStore: ObservableObject {
             ? StoragePaths.sanitizedFilename(suggestedFilename!)
             : StoragePaths.sanitizedFilename(url.lastPathComponent, fallback: isHLS ? "stream.mp4" : (url.host ?? "download.bin"))
 
+        let activeUA = AppSettings.shared.effectiveUserAgent(desktopMode: desktopModeEnabled)
         let prompt = InterceptedDownloadPrompt(
             urlString: urlStr,
             referrerURL: currentPageURL,
+            cookieHeader: nil,
+            userAgent: activeUA,
             filename: isHLS ? "\((initialName as NSString).deletingPathExtension).mp4" : initialName,
             isMagnet: false,
             isTorrentFile: false,
@@ -519,7 +615,19 @@ public final class BoltBrowserStore: ObservableObject {
         guard !isHLS else { return }
 
         Task {
-            let probe = try? await RemoteFileProbeResult.inspect(url: url)
+            let cookieHeader = await Self.extractCookieHeader(for: url)
+            await MainActor.run {
+                if var cur = self.pendingPrompt, cur.id == promptID {
+                    cur.cookieHeader = cookieHeader
+                    self.pendingPrompt = cur
+                }
+            }
+            let probe = try? await RemoteFileProbeResult.inspect(
+                url: url,
+                userAgent: activeUA,
+                referrerURL: currentPageURL,
+                cookieHeader: cookieHeader
+            )
             await MainActor.run {
                 guard var current = self.pendingPrompt, current.id == promptID else { return }
                 current.isProbing = false
@@ -533,6 +641,24 @@ public final class BoltBrowserStore: ObservableObject {
                 self.pendingPrompt = current
             }
         }
+    }
+
+    private static func extractCookieHeader(for url: URL) async -> String? {
+        let host = (url.host ?? "").lowercased()
+        guard !host.isEmpty else { return nil }
+        let path = url.path.isEmpty ? "/" : url.path
+        let allCookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        let matching = allCookies.filter { cookie in
+            let domain = cookie.domain.lowercased()
+            let domainMatch = domain.hasPrefix(".")
+                ? (host == String(domain.dropFirst()) || host.hasSuffix(domain))
+                : (host == domain || host.hasSuffix("." + domain))
+            let pathMatch = path.hasPrefix(cookie.path)
+            let secureOk = !cookie.isSecure || url.scheme?.lowercased() == "https"
+            return domainMatch && pathMatch && secureOk
+        }
+        guard !matching.isEmpty else { return nil }
+        return matching.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
     }
 
     public static func looksLikeDownloadableFile(url: URL) -> Bool {
@@ -570,13 +696,25 @@ public final class BoltBrowserStore: ObservableObject {
       let latestHLS = null;
       let latestMedia = null;
 
+      function isFeedOrThumbnailVideo(el) {
+        if (!el) return true;
+        try {
+          if (el.closest('a[href]')) return true;
+          if (el.closest('ytm-rich-item-renderer, ytm-video-with-context-renderer, ytm-compact-video-renderer, ytm-grid-video-renderer, ytm-reel-item-renderer, [class*="thumbnail"], [class*="preview-"], [class*="feed-item"]')) return true;
+          if (el.muted && el.loop) return true;
+          const r = el.getBoundingClientRect();
+          if (r.width < 180 || r.height < 100) return true;
+        } catch (e) {}
+        return false;
+      }
+
       function reportMedia(url, kind, title) {
         if (!url || typeof url !== 'string') return;
         try {
           const abs = new URL(url, location.href).href;
           if (!abs.startsWith('http')) return;
           const lower = abs.toLowerCase();
-          if (lower.endsWith('.ts') || lower.endsWith('.m4s')) return;
+          if (lower.endsWith('.ts') || lower.endsWith('.m4s') || lower.includes('storyboard') || lower.includes('ptracking') || lower.includes('log_event')) return;
           if (!mediaPattern.test(abs) && kind !== 'video' && kind !== 'audio' && !lower.includes('m3u8')) return;
           const isHLS = lower.includes('.m3u8');
           const isAudio = kind === 'audio' || /\\.(mp3|m4a|aac|ogg|wav|flac)(\\?|#|$)/i.test(abs);
@@ -611,34 +749,77 @@ public final class BoltBrowserStore: ObservableObject {
         return origOpen.apply(this, arguments);
       };
 
-      function attachPlayerHook(el) {
-        if (el.__boltHooked) return;
-        el.__boltHooked = true;
-        el.addEventListener('play', function() {
-          try {
-            if (el.muted && el.autoplay) return;
-            const raw = el.currentSrc || el.src || '';
-            let target = (raw && raw.startsWith('http')) ? raw : (latestHLS || latestMedia);
-            if (!target || !target.startsWith('http')) return;
-            const lower = target.toLowerCase();
-            const isHLS = lower.includes('.m3u8');
-            const isAudio = el.tagName.toLowerCase() === 'audio' || /\\.(mp3|m4a|aac|ogg|wav|flac)(\\?|#|$)/i.test(lower);
-            el.pause();
-            window.webkit?.messageHandlers?.boltMediaSniffer?.postMessage({
-              event: 'playInCustomPlayer',
-              url: target,
-              isHLS: isHLS,
-              isAudio: isAudio,
-              title: document.title || ''
-            });
-          } catch (e) {}
-        }, true);
+      // Videos stay playing inline on the page. Never auto-open Custom Player during scroll or autoplay.
+      // Only open Custom Player when user explicitly taps an active player video (not a feed preview card).
+      let tapStart = null;
+      document.addEventListener('touchstart', function(e) {
+        if (e.touches && e.touches.length === 1) {
+          tapStart = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now(), moved: false };
+        } else {
+          tapStart = null;
+        }
+      }, { passive: true, capture: true });
+
+      document.addEventListener('touchmove', function(e) {
+        if (!tapStart || !e.touches || !e.touches[0]) return;
+        const dx = Math.abs(e.touches[0].clientX - tapStart.x);
+        const dy = Math.abs(e.touches[0].clientY - tapStart.y);
+        if (dx > 10 || dy > 10) tapStart.moved = true;
+      }, { passive: true, capture: true });
+
+      function findTappedPlayerVideo(e) {
+        const targetEl = e.target;
+        if (targetEl && targetEl.closest && targetEl.closest('button, a[href], input, select, [role="button"], .ytp-button, .icon-button')) {
+          return null;
+        }
+        if (targetEl && targetEl.tagName && targetEl.tagName.toLowerCase() === 'video') {
+          return isFeedOrThumbnailVideo(targetEl) ? null : targetEl;
+        }
+        const x = e.clientX;
+        const y = e.clientY;
+        if (typeof x !== 'number' || typeof y !== 'number') return null;
+        const videos = document.querySelectorAll('video');
+        for (const v of videos) {
+          if (isFeedOrThumbnailVideo(v)) continue;
+          const r = v.getBoundingClientRect();
+          if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+            return v;
+          }
+        }
+        return null;
       }
+
+      document.addEventListener('click', function(e) {
+        try {
+          if (tapStart && (tapStart.moved || (Date.now() - tapStart.t) > 450)) {
+            tapStart = null;
+            return;
+          }
+          tapStart = null;
+          const el = findTappedPlayerVideo(e);
+          if (!el) return;
+          const raw = el.currentSrc || el.src || '';
+          let target = (raw && raw.startsWith('http')) ? raw : (latestHLS || latestMedia);
+          if (!target || !target.startsWith('http')) return;
+          const lower = target.toLowerCase();
+          const isHLS = lower.includes('.m3u8');
+          const isAudio = /\\.(mp3|m4a|aac|ogg|wav|flac)(\\?|#|$)/i.test(lower);
+          el.pause();
+          setTimeout(() => { try { el.pause(); } catch (_) {} }, 120);
+          window.webkit?.messageHandlers?.boltMediaSniffer?.postMessage({
+            event: 'playInCustomPlayer',
+            url: target,
+            isHLS: isHLS,
+            isAudio: isAudio,
+            title: document.title || ''
+          });
+        } catch (err) {}
+      }, true);
 
       function scanElements() {
         document.querySelectorAll('video, audio, source').forEach(el => {
           const tag = el.tagName.toLowerCase();
-          if (tag === 'video' || tag === 'audio') attachPlayerHook(el);
+          if (tag === 'video' && isFeedOrThumbnailVideo(el)) return;
           const src = el.currentSrc || el.src || el.getAttribute('src');
           const kind = tag === 'audio' ? 'audio' : 'video';
           if (src) reportMedia(src, kind, document.title);

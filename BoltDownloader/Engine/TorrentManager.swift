@@ -24,7 +24,12 @@ public final class TorrentManager: ObservableObject {
             saveDirectory: StoragePaths.torrentsDirectory.path,
             resumeDirectory: StoragePaths.resumeDirectory.path
         )
+        bridge.setDisableSeedingPermanently(AppSettings.shared.disableTorrentSeedingPermanently)
         startPolling()
+    }
+
+    public func setDisableSeedingPermanently(_ disabled: Bool) {
+        bridge.setDisableSeedingPermanently(disabled)
     }
 
     deinit {

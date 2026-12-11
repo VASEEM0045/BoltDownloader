@@ -239,9 +239,46 @@ struct TransfersView: View {
                     .font(tokens.telemetryFont(size: 11, weight: .semibold))
                     .foregroundStyle(tokens.cellularAccent)
             }
+
+            Divider().overlay(tokens.border)
+
+            storageIndicatorRow(tokens)
         }
         .padding(14)
         .boltCard(tokens)
+    }
+
+    private func storageIndicatorRow(_ tokens: BoltThemeTokens) -> some View {
+        let storage = DeviceStorageInfo.current()
+        let isLow = storage.usedFraction > 0.90
+        return VStack(spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: "internaldrive.fill")
+                    .font(.caption2)
+                    .foregroundStyle(isLow ? tokens.danger : tokens.accent)
+                Text("Storage Left: \(storage.availableFormatted) free")
+                    .font(tokens.telemetryFont(size: 11, weight: .bold))
+                    .foregroundStyle(isLow ? tokens.danger : tokens.textPrimary)
+                Spacer()
+                if storage.totalBytes > 0 {
+                    Text("\(Int((1.0 - storage.usedFraction) * 100))% of \(storage.totalFormatted)")
+                        .font(tokens.telemetryFont(size: 10, weight: .medium))
+                        .foregroundStyle(tokens.textSecondary)
+                }
+            }
+            if storage.totalBytes > 0 {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(tokens.textSecondary.opacity(0.18))
+                        Capsule()
+                            .fill(isLow ? tokens.danger : tokens.accent)
+                            .frame(width: max(4, geo.size.width * storage.usedFraction))
+                    }
+                }
+                .frame(height: 4)
+            }
+        }
     }
 
     private func radioBadge(label: String, active: Bool, color: Color, tokens: BoltThemeTokens) -> some View {
@@ -360,6 +397,7 @@ private struct TransferCardView: View {
     @EnvironmentObject private var coordinator: DownloadCoordinator
     @EnvironmentObject private var settings: AppSettings
     @State private var showChunkGrid = false
+    @State private var showingDeleteConfirm = false
 
     var body: some View {
         let tokens = themeManager.tokens
@@ -376,10 +414,11 @@ private struct TransferCardView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(item.title)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(tokens.textPrimary)
-                        .lineLimit(2)
+                    MarqueeText(
+                        text: item.title,
+                        font: .subheadline.weight(.bold),
+                        color: tokens.textPrimary
+                    )
 
                     HStack(spacing: 5) {
                         statusPill(tokens)
@@ -407,15 +446,6 @@ private struct TransferCardView: View {
                                 .padding(.vertical, 2)
                                 .background(tokens.accent.opacity(0.18))
                                 .foregroundStyle(tokens.accent)
-                                .clipShape(Capsule())
-                        }
-                        if let shaBadge = item.sha256Status.displayBadge {
-                            Text(shaBadge)
-                                .font(.system(size: 9, weight: .bold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(tokens.success.opacity(0.16))
-                                .foregroundStyle(tokens.success)
                                 .clipShape(Capsule())
                         }
                     }
@@ -447,15 +477,30 @@ private struct TransferCardView: View {
                         }
                     }
                     Button(role: .destructive) {
-                        coordinator.delete(id: item.id, removeFiles: true)
+                        showingDeleteConfirm = true
                     } label: {
-                        Label("Delete", systemImage: "trash")
+                        Label("Delete...", systemImage: "trash")
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .font(.title3)
                         .foregroundStyle(tokens.textSecondary)
                 }
+            }
+            .confirmationDialog(
+                "Remove \"\(item.title)\"?",
+                isPresented: $showingDeleteConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Delete Task & File(s)", role: .destructive) {
+                    coordinator.delete(id: item.id, removeFiles: true)
+                }
+                Button("Delete Task Only (Keep File)") {
+                    coordinator.delete(id: item.id, removeFiles: false)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Choose whether to remove the task and delete its file(s) from storage, or keep the downloaded file(s).")
             }
 
             // Progress bar
@@ -633,5 +678,97 @@ private struct ChunkGridView: View {
         case .completed: return tokens.success
         case .failed: return tokens.danger
         }
+    }
+}
+
+private struct MarqueeText: View {
+    let text: String
+    let font: Font
+    let color: Color
+
+    @State private var containerWidth: CGFloat = 0
+    @State private var textWidth: CGFloat = 0
+    @State private var startDate = Date()
+
+    private let gap: CGFloat = 36
+    private let speed: CGFloat = 28
+    private let pauseDuration: Double = 1.2
+
+    private var shouldScroll: Bool {
+        containerWidth > 0 && textWidth > containerWidth + 2
+    }
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            // Intrinsic row height anchor constrained to parent width
+            Text(text)
+                .font(font)
+                .lineLimit(1)
+                .opacity(0)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { containerWidth = geo.size.width }
+                            .onChange(of: geo.size.width) { _, w in containerWidth = w }
+                    }
+                )
+                .background(
+                    Text(text)
+                        .font(font)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .hidden()
+                        .background(
+                            GeometryReader { tGeo in
+                                Color.clear
+                                    .onAppear { textWidth = tGeo.size.width }
+                                    .onChange(of: tGeo.size.width) { _, w in textWidth = w }
+                            }
+                        )
+                )
+
+            if shouldScroll {
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                    let offset = currentOffset(at: context.date)
+                    HStack(spacing: gap) {
+                        Text(text)
+                            .font(font)
+                            .foregroundStyle(color)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text(text)
+                            .font(font)
+                            .foregroundStyle(color)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .offset(x: offset)
+                }
+            } else {
+                Text(text)
+                    .font(font)
+                    .foregroundStyle(color)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .clipped()
+        .onChange(of: text) { _, _ in
+            startDate = Date()
+        }
+    }
+
+    private func currentOffset(at date: Date) -> CGFloat {
+        let cycleDistance = textWidth + gap
+        guard cycleDistance > 0 else { return 0 }
+        let moveDuration = Double(cycleDistance / speed)
+        let totalCycle = pauseDuration + moveDuration
+        let elapsed = max(0, date.timeIntervalSince(startDate)).truncatingRemainder(dividingBy: totalCycle)
+        if elapsed < pauseDuration {
+            return 0
+        }
+        let progress = (elapsed - pauseDuration) / moveDuration
+        return -CGFloat(progress) * cycleDistance
     }
 }

@@ -41,18 +41,20 @@ public actor HLSDownloadAndMP4Job {
     private let playlistURL: URL
     private let referrerURL: String?
     private let userAgent: String
+    private let cookieHeader: String?
     private var suggestedTitle: String
     private var isCancelled = false
 
     private let workDir: URL
     private let session: URLSession
 
-    public init(id: UUID, url: URL, suggestedTitle: String, referrerURL: String? = nil, userAgent: String? = nil) {
+    public init(id: UUID, url: URL, suggestedTitle: String, referrerURL: String? = nil, userAgent: String? = nil, cookieHeader: String? = nil) {
         self.id = id
         self.playlistURL = url
         self.suggestedTitle = suggestedTitle
         self.referrerURL = referrerURL
-        self.userAgent = userAgent ?? "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        self.userAgent = userAgent ?? BrowserUserAgentPreset.chromeIOS.userAgentString
+        self.cookieHeader = cookieHeader
         self.workDir = StoragePaths.stagingDirectory.appendingPathComponent("hls_\(id.uuidString)", isDirectory: true)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.waitsForConnectivity = true
@@ -261,8 +263,12 @@ public actor HLSDownloadAndMP4Job {
     private func makeRequest(url: URL) -> URLRequest {
         var req = URLRequest(url: url)
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("*/*", forHTTPHeaderField: "Accept")
         if let referrerURL, !referrerURL.isEmpty {
             req.setValue(referrerURL, forHTTPHeaderField: "Referer")
+        }
+        if let cookieHeader, !cookieHeader.isEmpty {
+            req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
         return req
     }

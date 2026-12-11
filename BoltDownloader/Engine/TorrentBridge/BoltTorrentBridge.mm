@@ -46,7 +46,10 @@ std::string hexFromInfoHashes(const lt::info_hash_t &ih) {
     return hexFromBytes(ih.v2.data(), ih.v2.size());
 }
 
-NSString *stateStringForStatus(const lt::torrent_status &st) {
+NSString *stateStringForStatus(const lt::torrent_status &st, BOOL seedingDisabled) {
+    if (st.is_finished || st.is_seeding) {
+        return seedingDisabled ? @"Completed (Seeding Off)" : (st.state == lt::torrent_status::seeding ? @"Seeding" : @"Completed");
+    }
     if ((st.flags & lt::torrent_flags::paused) && !(st.flags & lt::torrent_flags::auto_managed)) {
         return @"Paused";
     }
@@ -55,7 +58,7 @@ NSString *stateStringForStatus(const lt::torrent_status &st) {
         case lt::torrent_status::downloading_metadata: return @"Fetching Metadata";
         case lt::torrent_status::downloading: return @"Downloading";
         case lt::torrent_status::finished: return @"Completed";
-        case lt::torrent_status::seeding: return @"Seeding";
+        case lt::torrent_status::seeding: return seedingDisabled ? @"Completed (Seeding Off)" : @"Seeding";
         case lt::torrent_status::checking_resume_data: return @"Fast-Resume Check";
         default: return @"Active";
     }
@@ -67,6 +70,7 @@ NSString *stateStringForStatus(const lt::torrent_status &st) {
     std::mutex _mutex;
     NSString *_baseSaveDir;
     NSString *_resumeDir;
+    BOOL _seedingDisabled;
 }
 @end
 
@@ -77,6 +81,7 @@ NSString *stateStringForStatus(const lt::torrent_status &st) {
     if (self) {
         _baseSaveDir = [saveDir copy];
         _resumeDir = [resumeDir copy];
+        _seedingDisabled = YES;
 
         lt::settings_pack pack;
         pack.set_str(lt::settings_pack::user_agent, "BoltDownloader/1.0 libtorrent/2.0.11");
@@ -88,9 +93,13 @@ NSString *stateStringForStatus(const lt::torrent_status &st) {
         pack.set_bool(lt::settings_pack::enable_natpmp, true);
         pack.set_bool(lt::settings_pack::enable_incoming_utp, true);
         pack.set_bool(lt::settings_pack::enable_outgoing_utp, true);
+        pack.set_bool(lt::settings_pack::seeding_outgoing_connections, false);
         pack.set_int(lt::settings_pack::connections_limit, 160);
         pack.set_int(lt::settings_pack::active_downloads, 5);
-        pack.set_int(lt::settings_pack::active_seeds, 2);
+        pack.set_int(lt::settings_pack::active_seeds, 0);
+        pack.set_int(lt::settings_pack::share_ratio_limit, 0);
+        pack.set_int(lt::settings_pack::seed_time_limit, 0);
+        pack.set_int(lt::settings_pack::seed_time_ratio_limit, 0);
         pack.set_int(lt::settings_pack::alert_mask,
                      lt::alert_category::status |
                      lt::alert_category::storage |
@@ -296,8 +305,41 @@ NSString *stateStringForStatus(const lt::torrent_status &st) {
     std::lock_guard<std::mutex> lock(_mutex);
     auto h = [self findHandleForHash:infoHash];
     if (h.is_valid()) {
+        lt::torrent_status st = h.status();
+        if (_seedingDisabled && (st.is_finished || st.is_seeding)) {
+            h.unset_flags(lt::torrent_flags::auto_managed);
+            h.pause(lt::torrent_handle::graceful_pause);
+            return;
+        }
         h.set_flags(lt::torrent_flags::auto_managed);
         h.resume();
+    }
+}
+
+- (void)setDisableSeedingPermanently:(BOOL)disabled {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _seedingDisabled = disabled;
+    if (!_session) return;
+
+    lt::settings_pack pack;
+    pack.set_bool(lt::settings_pack::seeding_outgoing_connections, !disabled);
+    pack.set_int(lt::settings_pack::active_seeds, disabled ? 0 : 2);
+    if (disabled) {
+        pack.set_int(lt::settings_pack::share_ratio_limit, 0);
+        pack.set_int(lt::settings_pack::seed_time_limit, 0);
+        pack.set_int(lt::settings_pack::seed_time_ratio_limit, 0);
+    }
+    _session->apply_settings(pack);
+
+    if (disabled) {
+        for (const auto &h : _session->get_torrents()) {
+            if (!h.is_valid()) continue;
+            lt::torrent_status st = h.status();
+            if (st.is_finished || st.is_seeding) {
+                h.unset_flags(lt::torrent_flags::auto_managed);
+                h.pause(lt::torrent_handle::graceful_pause);
+            }
+        }
     }
 }
 
@@ -333,6 +375,13 @@ NSString *stateStringForStatus(const lt::torrent_status &st) {
     std::vector<lt::alert *> alerts;
     _session->pop_alerts(&alerts);
     for (lt::alert *a : alerts) {
+        if (auto *tfa = lt::alert_cast<lt::torrent_finished_alert>(a)) {
+            if (_seedingDisabled && tfa->handle.is_valid()) {
+                tfa->handle.unset_flags(lt::torrent_flags::auto_managed);
+                tfa->handle.pause(lt::torrent_handle::graceful_pause);
+                tfa->handle.save_resume_data(lt::torrent_handle::save_info_dict);
+            }
+        }
         if (auto *srd = lt::alert_cast<lt::save_resume_data_alert>(a)) {
             std::vector<char> buf = lt::write_resume_data_buf(srd->params);
             std::string h = hexFromInfoHashes(srd->handle.info_hashes());
@@ -353,6 +402,15 @@ NSString *stateStringForStatus(const lt::torrent_status &st) {
     for (const auto &h : _session->get_torrents()) {
         if (!h.is_valid()) continue;
         lt::torrent_status st = h.status();
+        if (_seedingDisabled && (st.is_finished || st.is_seeding)) {
+            if ((st.flags & lt::torrent_flags::auto_managed) != lt::torrent_flags_t{} ||
+                (st.flags & lt::torrent_flags::paused) == lt::torrent_flags_t{}) {
+                h.unset_flags(lt::torrent_flags::auto_managed);
+                h.pause(lt::torrent_handle::graceful_pause);
+                h.save_resume_data(lt::torrent_handle::save_info_dict);
+                st = h.status();
+            }
+        }
 
         BoltTorrentStatus *item = [[BoltTorrentStatus alloc] init];
         std::string hashStr = hexFromInfoHashes(st.info_hashes);
@@ -369,7 +427,7 @@ NSString *stateStringForStatus(const lt::torrent_status &st) {
                       ((st.flags & lt::torrent_flags::auto_managed) == lt::torrent_flags_t{});
         item.finished = st.is_finished || st.is_seeding;
         item.hasMetadata = st.has_metadata;
-        item.stateText = stateStringForStatus(st);
+        item.stateText = stateStringForStatus(st, _seedingDisabled);
 
         NSMutableArray<BoltTorrentFileInfo *> *fileList = [NSMutableArray array];
         if (auto ti = h.torrent_file()) {

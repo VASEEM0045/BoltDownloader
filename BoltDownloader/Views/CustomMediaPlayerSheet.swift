@@ -21,17 +21,21 @@ public struct PlayableMediaSource: Identifiable, Equatable {
 
 private struct AVPlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
+    var videoGravity: AVLayerVideoGravity = .resizeAspect
 
     func makeUIView(context: Context) -> PlayerContainerUIView {
         let view = PlayerContainerUIView()
         view.playerLayer.player = player
-        view.playerLayer.videoGravity = .resizeAspect
+        view.playerLayer.videoGravity = videoGravity
         return view
     }
 
     func updateUIView(_ uiView: PlayerContainerUIView, context: Context) {
         if uiView.playerLayer.player !== player {
             uiView.playerLayer.player = player
+        }
+        if uiView.playerLayer.videoGravity != videoGravity {
+            uiView.playerLayer.videoGravity = videoGravity
         }
     }
 
@@ -60,6 +64,9 @@ struct CustomMediaPlayerSheet: View {
     @State private var statusMessage: String?
     @State private var queuedDownloadID: UUID?
     @State private var timeObserverToken: Any?
+    @State private var isFullscreen = false
+    @State private var fillAspect = false
+    @State private var showFullscreenHUD = true
 
     private var activeDownloadItem: DownloadItem? {
         if let id = queuedDownloadID {
@@ -147,6 +154,25 @@ struct CustomMediaPlayerSheet: View {
                             .padding(14)
 
                             Spacer()
+
+                            if !source.isAudio {
+                                HStack {
+                                    Spacer()
+                                    Button {
+                                        showFullscreenHUD = true
+                                        isFullscreen = true
+                                    } label: {
+                                        Label("Fullscreen", systemImage: "arrow.up.left.and.arrow.down.right")
+                                            .font(.caption.weight(.bold))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(Color.black.opacity(0.68))
+                                            .foregroundStyle(.white)
+                                            .clipShape(Capsule())
+                                    }
+                                }
+                                .padding(14)
+                            }
                         }
                     }
 
@@ -200,7 +226,7 @@ struct CustomMediaPlayerSheet: View {
                         }
 
                         // Transport Buttons
-                        HStack(spacing: 22) {
+                        HStack(spacing: 16) {
                             Button {
                                 isMuted.toggle()
                                 player?.isMuted = isMuted
@@ -242,6 +268,14 @@ struct CustomMediaPlayerSheet: View {
                                     .padding(.vertical, 4)
                                     .boltCard(tokens, elevated: true)
                             }
+
+                            Button {
+                                showFullscreenHUD = true
+                                isFullscreen = true
+                            } label: {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            }
+                            .accessibilityLabel("View in Fullscreen")
                         }
                         .font(.title3)
                         .foregroundStyle(tokens.textPrimary)
@@ -270,9 +304,235 @@ struct CustomMediaPlayerSheet: View {
                     }
                 }
             }
-            .onAppear { setupPlayer() }
-            .onDisappear { teardownPlayer() }
+            .onAppear {
+                if player == nil {
+                    setupPlayer()
+                }
+            }
+            .onDisappear {
+                if !isFullscreen {
+                    teardownPlayer()
+                }
+            }
+            .fullScreenCover(isPresented: $isFullscreen) {
+                fullscreenPlayerView(tokens: tokens)
+            }
         }
+    }
+
+    @ViewBuilder
+    private func fullscreenPlayerView(tokens: BoltThemeTokens) -> some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if let player {
+                AVPlayerLayerView(
+                    player: player,
+                    videoGravity: fillAspect ? .resizeAspectFill : .resizeAspect
+                )
+                .ignoresSafeArea()
+            }
+
+            if source.isAudio {
+                VStack(spacing: 14) {
+                    Image(systemName: "waveform.circle.fill")
+                        .font(.system(size: 84))
+                        .foregroundStyle(tokens.accent)
+                    Text(source.title)
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                }
+            }
+
+            Color.clear
+                .contentShape(Rectangle())
+                .ignoresSafeArea()
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showFullscreenHUD.toggle()
+                    }
+                }
+
+            if showFullscreenHUD {
+                VStack(spacing: 0) {
+                    // Top Fullscreen Overlay Bar
+                    HStack(spacing: 10) {
+                        Button {
+                            isFullscreen = false
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                Text("Exit")
+                            }
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(Color.black.opacity(0.68))
+                            .foregroundStyle(.white)
+                            .clipShape(Capsule())
+                        }
+
+                        Text(source.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+
+                        Spacer()
+
+                        if !source.isAudio {
+                            Button {
+                                fillAspect.toggle()
+                            } label: {
+                                Image(systemName: fillAspect ? "arrow.down.right.and.arrow.up.left.rectangle" : "arrow.up.left.and.down.right.rectangle")
+                                    .font(.callout.weight(.semibold))
+                                    .padding(8)
+                                    .background(Color.black.opacity(0.68))
+                                    .foregroundStyle(.white)
+                                    .clipShape(Circle())
+                            }
+                            .accessibilityLabel(fillAspect ? "Fit Screen" : "Fill Screen")
+                        }
+
+                        if !source.url.isFileURL {
+                            Button {
+                                triggerDirectDownload()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: activeDownloadItem == nil ? "arrow.down.circle.fill" : "checkmark.circle.fill")
+                                        .font(.title3)
+                                    Text(activeDownloadItem == nil ? (source.isHLS ? "Download MP4" : "Download") : "Queued")
+                                        .font(.caption.weight(.bold))
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(activeDownloadItem == nil ? tokens.accent : tokens.success)
+                                .foregroundStyle(tokens.isLight ? .white : .black)
+                                .clipShape(Capsule())
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                    .padding(.bottom, 18)
+                    .background(
+                        LinearGradient(
+                            colors: [Color.black.opacity(0.75), Color.clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+
+                    Spacer()
+
+                    // Bottom Fullscreen Controls Overlay
+                    VStack(spacing: 10) {
+                        if let statusMessage {
+                            HStack {
+                                Text(statusMessage)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(tokens.accent)
+                                Spacer()
+                                if activeDownloadItem != nil {
+                                    Button("View Downloads") {
+                                        isFullscreen = false
+                                        teardownPlayer()
+                                        dismiss()
+                                        onGoToDownloads()
+                                    }
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(tokens.success)
+                                }
+                            }
+                        }
+
+                        VStack(spacing: 4) {
+                            Slider(
+                                value: Binding(
+                                    get: { currentTime },
+                                    set: { newVal in
+                                        currentTime = newVal
+                                        isSeeking = true
+                                    }
+                                ),
+                                in: 0...max(1, duration),
+                                onEditingChanged: { editing in
+                                    isSeeking = editing
+                                    if !editing {
+                                        player?.seek(to: CMTime(seconds: currentTime, preferredTimescale: 600))
+                                    }
+                                }
+                            )
+                            .tint(tokens.accent)
+
+                            HStack {
+                                Text(FileTypeHelper.formatDuration(currentTime))
+                                Spacer()
+                                Text(duration > 0 ? FileTypeHelper.formatDuration(duration) : "Live / Stream")
+                            }
+                            .font(tokens.telemetryFont(size: 11, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.85))
+                        }
+
+                        HStack(spacing: 22) {
+                            Button {
+                                isMuted.toggle()
+                                player?.isMuted = isMuted
+                            } label: {
+                                Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            }
+
+                            Button { seekBy(-10) } label: { Image(systemName: "gobackward.10") }
+
+                            Button { togglePlayPause() } label: {
+                                Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                    .font(.system(size: 42))
+                                    .foregroundStyle(tokens.accent)
+                            }
+
+                            Button { seekBy(10) } label: { Image(systemName: "goforward.10") }
+
+                            Menu {
+                                ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
+                                    Button("\(rate == 1.0 ? "1x" : String(format: "%.2gx", rate))") {
+                                        playbackRate = rate
+                                        if isPlaying { player?.rate = rate }
+                                    }
+                                }
+                            } label: {
+                                Text(playbackRate == 1.0 ? "1x" : String(format: "%.2gx", playbackRate))
+                                    .font(tokens.telemetryFont(size: 12, weight: .bold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.white.opacity(0.18))
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+
+                            Button {
+                                isFullscreen = false
+                            } label: {
+                                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                            }
+                        }
+                        .font(.title3)
+                        .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 20)
+                    .padding(.bottom, 18)
+                    .background(
+                        LinearGradient(
+                            colors: [Color.clear, Color.black.opacity(0.82)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
+            }
+        }
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
     }
 
     private func setupPlayer() {
@@ -281,7 +541,7 @@ struct CustomMediaPlayerSheet: View {
             asset = AVURLAsset(url: source.url)
         } else {
             var headers: [String: String] = [
-                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+                "User-Agent": settings.effectiveUserAgent
             ]
             if let ref = source.referrerURL, !ref.isEmpty {
                 headers["Referer"] = ref

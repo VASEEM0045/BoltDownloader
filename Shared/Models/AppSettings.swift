@@ -32,6 +32,56 @@ public enum SpeedUnit: String, CaseIterable, Codable, Identifiable {
     }
 }
 
+public enum BrowserUserAgentPreset: String, CaseIterable, Codable, Identifiable {
+    case chromeIOS = "Chrome iOS (Official)"
+    case macOSLatest = "macOS Safari Latest"
+    case chromeDesktop = "Chrome Desktop"
+    case chromeAndroid = "Chrome Android"
+    case mozillaFirefox = "Mozilla Firefox"
+    case safariIOS = "Safari iOS"
+    case custom = "Custom UA"
+
+    public var id: String { rawValue }
+
+    public var userAgentString: String {
+        switch self {
+        case .chromeIOS:
+            return "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1"
+        case .macOSLatest:
+            return "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+        case .chromeDesktop:
+            return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        case .chromeAndroid:
+            return "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.135 Mobile Safari/537.36"
+        case .mozillaFirefox:
+            return "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
+        case .safariIOS:
+            return "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
+        case .custom:
+            return "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1"
+        }
+    }
+
+    public var jsPlatform: String {
+        switch self {
+        case .chromeIOS, .safariIOS: return "iPhone"
+        case .macOSLatest: return "MacIntel"
+        case .chromeDesktop, .mozillaFirefox: return "Win32"
+        case .chromeAndroid: return "Linux armv8l"
+        case .custom: return "iPhone"
+        }
+    }
+
+    public var jsVendor: String {
+        switch self {
+        case .chromeIOS, .safariIOS, .macOSLatest: return "Apple Computer, Inc."
+        case .chromeDesktop, .chromeAndroid: return "Google Inc."
+        case .mozillaFirefox: return ""
+        case .custom: return "Apple Computer, Inc."
+        }
+    }
+}
+
 @MainActor
 public final class AppSettings: ObservableObject {
     public static let shared = AppSettings()
@@ -94,6 +144,69 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(usbExportFolderName, forKey: Keys.usbFolderName) }
     }
 
+    @Published public var userAgentPreset: BrowserUserAgentPreset {
+        didSet { defaults.set(userAgentPreset.rawValue, forKey: Keys.uaPreset) }
+    }
+
+    @Published public var customUserAgentString: String {
+        didSet { defaults.set(customUserAgentString, forKey: Keys.customUA) }
+    }
+
+    @Published public var strictUserAgentEnforcement: Bool {
+        didSet { defaults.set(strictUserAgentEnforcement, forKey: Keys.strictUA) }
+    }
+
+    @Published public var disableTorrentSeedingPermanently: Bool {
+        didSet { defaults.set(disableTorrentSeedingPermanently, forKey: Keys.disableSeeding) }
+    }
+
+    public var effectiveUserAgent: String {
+        if userAgentPreset == .custom {
+            let trimmed = customUserAgentString.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return userAgentPreset.userAgentString
+    }
+
+    public func effectiveUserAgent(desktopMode: Bool) -> String {
+        if desktopMode {
+            switch userAgentPreset {
+            case .chromeIOS, .chromeAndroid, .safariIOS:
+                return BrowserUserAgentPreset.macOSLatest.userAgentString
+            default:
+                return effectiveUserAgent
+            }
+        }
+        return effectiveUserAgent
+    }
+
+    public func navigatorSpoofScript(desktopMode: Bool) -> String {
+        let activePreset: BrowserUserAgentPreset = {
+            if desktopMode && (userAgentPreset == .chromeIOS || userAgentPreset == .chromeAndroid || userAgentPreset == .safariIOS) {
+                return .macOSLatest
+            }
+            return userAgentPreset
+        }()
+        let ua = effectiveUserAgent(desktopMode: desktopMode)
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+        let platform = activePreset.jsPlatform.replacingOccurrences(of: "'", with: "\\'")
+        let vendor = activePreset.jsVendor.replacingOccurrences(of: "'", with: "\\'")
+        return """
+        (function() {
+          try {
+            const ua = '\(ua)';
+            const plat = '\(platform)';
+            const vend = '\(vendor)';
+            Object.defineProperty(Navigator.prototype, 'userAgent', { get: () => ua, configurable: true });
+            Object.defineProperty(Navigator.prototype, 'appVersion', { get: () => ua.replace(/^Mozilla\\//, ''), configurable: true });
+            Object.defineProperty(Navigator.prototype, 'platform', { get: () => plat, configurable: true });
+            Object.defineProperty(Navigator.prototype, 'vendor', { get: () => vend, configurable: true });
+          } catch (e) {}
+        })();
+        """
+    }
+
     private enum Keys {
         static let maxConcurrent = "bolt.maxConcurrent"
         static let partsCount = "bolt.downloadPartsCount"
@@ -105,6 +218,10 @@ public final class AppSettings: ObservableObject {
         static let cellStreams = "bolt.cellStreams"
         static let usbBookmark = "bolt.usbBookmark"
         static let usbFolderName = "bolt.usbFolderName"
+        static let uaPreset = "bolt.uaPreset"
+        static let customUA = "bolt.customUA"
+        static let strictUA = "bolt.strictUA"
+        static let disableSeeding = "bolt.disableSeeding"
     }
 
     private init() {
@@ -125,7 +242,7 @@ public final class AppSettings: ObservableObject {
 
         self.dualBoostByDefault = suite.object(forKey: Keys.dualBoost) as? Bool ?? true
         self.adGuardEnabled = suite.object(forKey: Keys.adGuard) as? Bool ?? true
-        self.autoVerifySHA256 = suite.object(forKey: Keys.autoSHA) as? Bool ?? true
+        self.autoVerifySHA256 = false
 
         let storedWifi = suite.integer(forKey: Keys.wifiStreams)
         self.wifiParallelStreams = storedWifi == 0 ? 4 : min(8, max(1, storedWifi))
@@ -135,5 +252,14 @@ public final class AppSettings: ObservableObject {
 
         self.usbExportBookmark = suite.data(forKey: Keys.usbBookmark)
         self.usbExportFolderName = suite.string(forKey: Keys.usbFolderName)
+
+        if let rawUA = suite.string(forKey: Keys.uaPreset), let preset = BrowserUserAgentPreset(rawValue: rawUA) {
+            self.userAgentPreset = preset
+        } else {
+            self.userAgentPreset = .chromeIOS
+        }
+        self.customUserAgentString = suite.string(forKey: Keys.customUA) ?? BrowserUserAgentPreset.chromeIOS.userAgentString
+        self.strictUserAgentEnforcement = suite.object(forKey: Keys.strictUA) as? Bool ?? true
+        self.disableTorrentSeedingPermanently = suite.object(forKey: Keys.disableSeeding) as? Bool ?? true
     }
 }

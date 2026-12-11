@@ -22,6 +22,9 @@ struct BrowserView: View {
         let isStarred = browser.isBookmarked(currentURL)
         let mediaCount = browser.activeDetectedMedia.count
 
+        let activeUA = settings.effectiveUserAgent(desktopMode: browser.desktopModeEnabled)
+        let uaScript = settings.navigatorSpoofScript(desktopMode: browser.desktopModeEnabled)
+
         NavigationStack {
             ZStack {
                 tokens.background.ignoresSafeArea()
@@ -53,77 +56,7 @@ struct BrowserView: View {
                         .background(tokens.warning.opacity(0.14))
                     }
 
-                    // Clean Top URL Bar + AdBlock ON/OFF Switch (No "AdGuard Browser" branding)
-                    HStack(spacing: 8) {
-                        Button {
-                            settings.adGuardEnabled.toggle()
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 150_000_000)
-                                browser.webViews[browser.activeTabID]?.reload()
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: settings.adGuardEnabled ? "shield.checkered" : "shield.slash")
-                                    .font(.system(size: 12, weight: .bold))
-                                Text(settings.adGuardEnabled ? "ON" : "OFF")
-                                    .font(.system(size: 10, weight: .heavy))
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background((settings.adGuardEnabled ? tokens.success : tokens.textSecondary).opacity(0.18))
-                            .foregroundStyle(settings.adGuardEnabled ? tokens.success : tokens.textSecondary)
-                            .clipShape(Capsule())
-                        }
-                        .accessibilityLabel(settings.adGuardEnabled ? "AdBlocker On" : "AdBlocker Off")
-
-                        SelectableURLTextField(
-                            text: $browser.addressText,
-                            placeholder: "Search or enter URL...",
-                            textColor: UIColor(tokens.textPrimary),
-                            placeholderColor: UIColor(tokens.textSecondary),
-                            tintColor: UIColor(tokens.accent),
-                            onSubmit: {
-                                browser.navigate(to: browser.addressText)
-                            },
-                            onShare: { url in
-                                browser.shareSheetURL = url
-                            }
-                        )
-                        .frame(height: 24)
-
-                        Button {
-                            browser.toggleBookmark(title: currentTitle, urlString: currentURL)
-                        } label: {
-                            Image(systemName: isStarred ? "star.fill" : "star")
-                                .font(.caption.bold())
-                                .foregroundStyle(isStarred ? tokens.warning : tokens.textSecondary)
-                        }
-
-                        Button {
-                            if browser.isLoading {
-                                browser.webViews[browser.activeTabID]?.stopLoading()
-                            } else {
-                                browser.webViews[browser.activeTabID]?.reload()
-                            }
-                        } label: {
-                            Image(systemName: browser.isLoading ? "xmark" : "arrow.clockwise")
-                                .font(.caption.bold())
-                                .foregroundStyle(tokens.textSecondary)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .boltCard(tokens, elevated: true)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 8)
-
-                    if browser.isLoading {
-                        ProgressView(value: browser.loadProgress)
-                            .tint(tokens.accent)
-                            .padding(.horizontal, 12)
-                            .padding(.top, 4)
-                    }
-
+                    // Main Page Stage (Screenshot-style Homepage OR Live WebView)
                     ZStack {
                         ForEach(browser.tabs) { tab in
                             BoltWebViewContainer(
@@ -131,76 +64,186 @@ struct BrowserView: View {
                                 initialURLString: tab.urlString,
                                 adGuardEnabled: settings.adGuardEnabled,
                                 desktopMode: browser.desktopModeEnabled,
+                                customUserAgent: settings.strictUserAgentEnforcement ? activeUA : nil,
+                                navigatorSpoofScript: settings.strictUserAgentEnforcement ? uaScript : nil,
                                 store: browser,
                                 onCompletedRefresh: onTransferQueued
                             )
-                            .opacity(tab.id == browser.activeTabID ? 1 : 0)
-                            .allowsHitTesting(tab.id == browser.activeTabID)
+                            .opacity((tab.id == browser.activeTabID && !browser.isShowingHomePage) ? 1 : 0)
+                            .allowsHitTesting(tab.id == browser.activeTabID && !browser.isShowingHomePage)
                             .zIndex(tab.id == browser.activeTabID ? 1 : 0)
                         }
+
+                        if browser.isShowingHomePage {
+                            BoltBrowserHomeView(
+                                browser: browser,
+                                tokens: tokens,
+                                adGuardEnabled: settings.adGuardEnabled,
+                                onToggleAdBlock: {
+                                    settings.adGuardEnabled.toggle()
+                                }
+                            )
+                            .zIndex(2)
+                        }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if browser.isLoading && !browser.isShowingHomePage {
+                        ProgressView(value: browser.loadProgress)
+                            .tint(tokens.accent)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 4)
+                    }
+
+                    // Bottom Omnibar + Nav & Tab Bar (Screenshot-Matched Layout)
+                    VStack(spacing: 8) {
+                        // Row 1: Pill URL / Search Bar
+                        HStack(spacing: 8) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(tokens.textSecondary)
+
+                            SelectableURLTextField(
+                                text: $browser.addressText,
+                                placeholder: "Search or enter address",
+                                textColor: UIColor(tokens.textPrimary),
+                                placeholderColor: UIColor(tokens.textSecondary),
+                                tintColor: UIColor(tokens.accent),
+                                focusTrigger: browser.focusAddressBarTrigger,
+                                onSubmit: {
+                                    browser.navigate(to: browser.addressText)
+                                },
+                                onShare: { url in
+                                    browser.shareSheetURL = url
+                                }
+                            )
+                            .frame(height: 22)
+
+                            if mediaCount > 0 {
+                                Button {
+                                    showingMediaSheet = true
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "play.fill")
+                                            .font(.system(size: 9, weight: .bold))
+                                        Text("\(mediaCount)")
+                                            .font(tokens.telemetryFont(size: 10, weight: .bold))
+                                    }
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 4)
+                                    .background(tokens.accent)
+                                    .foregroundStyle(tokens.isLight ? Color.white : Color.black)
+                                    .clipShape(Capsule())
+                                }
+                            } else {
+                                Button {
+                                    showingMediaSheet = true
+                                } label: {
+                                    Image(systemName: "play.square.stack")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(tokens.textSecondary)
+                                }
+                            }
+
+                            if !browser.isShowingHomePage {
+                                Button {
+                                    browser.toggleBookmark(title: currentTitle, urlString: currentURL)
+                                } label: {
+                                    Image(systemName: isStarred ? "star.fill" : "star")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(isStarred ? tokens.warning : tokens.textSecondary)
+                                }
+
+                                Button {
+                                    if browser.isLoading {
+                                        browser.webViews[browser.activeTabID]?.stopLoading()
+                                    } else {
+                                        browser.webViews[browser.activeTabID]?.reload()
+                                    }
+                                } label: {
+                                    Image(systemName: browser.isLoading ? "xmark" : "arrow.clockwise")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(tokens.textSecondary)
+                                }
+                            }
+
+                            Button {
+                                showingLibrarySheet = true
+                            } label: {
+                                Image(systemName: "book.closed")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(tokens.textSecondary)
+                            }
+
+                            Button {
+                                showingAdvancedSheet = true
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(tokens.textPrimary)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(tokens.surfaceElevated)
+                        .clipShape(Capsule(style: .continuous))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(tokens.border, lineWidth: 1)
+                        )
+
+                        // Row 2: Slim 4-Slot Nav & Tab Pill (<  >  +  ❐ N)
+                        HStack(spacing: 0) {
+                            Button {
+                                browser.webViews[browser.activeTabID]?.goBack()
+                            } label: {
+                                Image(systemName: "chevron.left")
+                                    .frame(maxWidth: .infinity, minHeight: 36)
+                            }
+                            .disabled(!browser.canGoBack)
+                            .opacity(browser.canGoBack ? 1.0 : 0.4)
+
+                            Button {
+                                browser.webViews[browser.activeTabID]?.goForward()
+                            } label: {
+                                Image(systemName: "chevron.right")
+                                    .frame(maxWidth: .infinity, minHeight: 36)
+                            }
+                            .disabled(!browser.canGoForward)
+                            .opacity(browser.canGoForward ? 1.0 : 0.4)
+
+                            Button {
+                                browser.addTab(urlString: BoltBrowserStore.homeURLString)
+                            } label: {
+                                Image(systemName: "plus.circle")
+                                    .frame(maxWidth: .infinity, minHeight: 36)
+                            }
+
+                            Button {
+                                showingTabsSheet = true
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "square.on.square")
+                                    Text("\(browser.tabs.count)")
+                                        .font(tokens.telemetryFont(size: 12, weight: .bold))
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 36)
+                            }
+                        }
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(tokens.textPrimary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(tokens.surface)
+                        .clipShape(Capsule(style: .continuous))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(tokens.border, lineWidth: 1)
+                        )
+                    }
+                    .padding(.horizontal, 14)
                     .padding(.top, 6)
-
-                    // Bottom navigation toolbar
-                    HStack(spacing: 16) {
-                        Button {
-                            browser.webViews[browser.activeTabID]?.goBack()
-                        } label: {
-                            Image(systemName: "chevron.left")
-                        }
-                        .disabled(!browser.canGoBack)
-
-                        Button {
-                            browser.webViews[browser.activeTabID]?.goForward()
-                        } label: {
-                            Image(systemName: "chevron.right")
-                        }
-                        .disabled(!browser.canGoForward)
-
-                        Spacer()
-
-                        Button {
-                            showingMediaSheet = true
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "play.square.stack.fill")
-                                Text(mediaCount > 0 ? "Media (\(mediaCount))" : "Media")
-                                    .font(tokens.telemetryFont(size: 11, weight: .bold))
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(mediaCount > 0 ? tokens.accent : tokens.surfaceElevated)
-                            .foregroundStyle(mediaCount > 0 ? (tokens.isLight ? Color.white : Color.black) : tokens.textSecondary)
-                            .clipShape(Capsule())
-                        }
-
-                        Button {
-                            showingLibrarySheet = true
-                        } label: {
-                            Image(systemName: "book.closed.fill")
-                        }
-
-                        Button {
-                            showingTabsSheet = true
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "square.on.square")
-                                Text("\(browser.tabs.count)")
-                                    .font(tokens.telemetryFont(size: 12, weight: .bold))
-                            }
-                        }
-
-                        Button {
-                            showingAdvancedSheet = true
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                        }
-                    }
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(tokens.textPrimary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(tokens.surface)
+                    .padding(.bottom, 8)
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
@@ -290,15 +333,17 @@ struct BrowserView: View {
             .sheet(item: $browser.pendingPrompt) { prompt in
                 DownloadConfirmSheet(
                     initialPrompt: prompt,
-                    onConfirm: { latestPrompt, finalFilename, expectedSHA, boostEnabled in
+                    onConfirm: { latestPrompt, finalFilename, boostEnabled in
                         coordinator.addInput(
                             latestPrompt.urlString,
-                            expectedSHA256: expectedSHA,
+                            expectedSHA256: nil,
                             boostEnabled: boostEnabled,
                             customFilename: finalFilename,
                             knownSize: latestPrompt.totalBytes,
                             supportsByteRanges: latestPrompt.supportsByteRanges,
-                            referrerURL: latestPrompt.referrerURL
+                            referrerURL: latestPrompt.referrerURL,
+                            cookieHeader: latestPrompt.cookieHeader,
+                            userAgent: latestPrompt.userAgent ?? settings.effectiveUserAgent(desktopMode: browser.desktopModeEnabled)
                         )
                         browser.pendingPrompt = nil
                         onTransferQueued()
@@ -315,6 +360,120 @@ struct BrowserView: View {
                 ShareActivitySheet(url: wrapped.url)
             }
         }
+    }
+}
+
+private struct BoltBrowserHomeView: View {
+    @ObservedObject var browser: BoltBrowserStore
+    let tokens: BoltThemeTokens
+    let adGuardEnabled: Bool
+    let onToggleAdBlock: () -> Void
+
+    private let quickLinks: [(title: String, url: String, icon: String, tint: Color)] = [
+        ("DuckDuckGo", "https://duckduckgo.com", "magnifyingglass.circle.fill", Color(hex: 0xF59E0B)),
+        ("Google", "https://www.google.com", "globe", Color(hex: 0x3B82F6)),
+        ("Archive.org", "https://archive.org", "books.vertical.fill", Color(hex: 0x06B6D4)),
+        ("GitHub", "https://github.com", "chevron.left.forwardslash.chevron.right", Color(hex: 0x10B981))
+    ]
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10)
+    ]
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 18) {
+                Spacer(minLength: 28)
+
+                // Top Globe Icon Tile
+                Image(systemName: "globe")
+                    .font(.system(size: 28, weight: .medium))
+                    .foregroundStyle(tokens.accent)
+                    .frame(width: 58, height: 58)
+                    .background(tokens.accent.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+
+                VStack(spacing: 6) {
+                    Text("Bolt Browser")
+                        .font(.title2.weight(.bold))
+                        .foregroundStyle(tokens.textPrimary)
+
+                    Text("Search with DuckDuckGo or enter any website address.")
+                        .font(.caption)
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(tokens.textSecondary)
+                        .padding(.horizontal, 24)
+                }
+
+                // Primary Accent Pill CTA
+                Button {
+                    browser.focusAddressBarTrigger += 1
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Search or Enter Address")
+                            .font(.subheadline.weight(.bold))
+                    }
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 12)
+                    .background(tokens.accent)
+                    .foregroundStyle(tokens.isLight ? Color.white : Color.black)
+                    .clipShape(Capsule(style: .continuous))
+                }
+
+                // 2x2 Quick Access Tiles (DuckDuckGo, Google, Archive.org, GitHub)
+                LazyVGrid(columns: columns, spacing: 10) {
+                    ForEach(quickLinks, id: \.title) { link in
+                        Button {
+                            browser.navigate(to: link.url)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: link.icon)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(link.tint)
+                                    .frame(width: 32, height: 32)
+                                    .background(link.tint.opacity(0.16))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                Text(link.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(tokens.textPrimary)
+                                    .lineLimit(1)
+
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 11)
+                            .background(tokens.surfaceElevated)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(tokens.border, lineWidth: 1)
+                            )
+                        }
+                    }
+                }
+                .padding(.horizontal, 22)
+
+                // AdBlocker Status Pill
+                Button(action: onToggleAdBlock) {
+                    HStack(spacing: 6) {
+                        Image(systemName: adGuardEnabled ? "shield.lefthalf.filled" : "shield.slash")
+                            .font(.caption.weight(.semibold))
+                        Text(adGuardEnabled ? "AdBlocker Blocking Active" : "AdBlocker Disabled (Tap to Enable)")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(adGuardEnabled ? tokens.textSecondary : tokens.warning)
+                    .padding(.top, 4)
+                }
+
+                Spacer(minLength: 16)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .background(tokens.background)
     }
 }
 
@@ -340,6 +499,7 @@ private struct DetectedMediaSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var themeManager: ThemeManager
+    @State private var isRefreshing = false
 
     var body: some View {
         let tokens = themeManager.tokens
@@ -361,6 +521,17 @@ private struct DetectedMediaSheet: View {
                             .font(.caption)
                             .multilineTextAlignment(.center)
                             .foregroundStyle(tokens.textSecondary)
+
+                        Button {
+                            triggerRefresh()
+                        } label: {
+                            Label(isRefreshing ? "Scanning..." : "Refresh & Scan Page", systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.bold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(tokens.accent)
+                        .disabled(isRefreshing)
+                        .padding(.top, 4)
                     }
                     .padding(28)
                 } else {
@@ -449,10 +620,32 @@ private struct DetectedMediaSheet: View {
             .navigationTitle("Detected Media (\(items.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        triggerRefresh()
+                    } label: {
+                        if isRefreshing {
+                            ProgressView().scaleEffect(0.8)
+                        } else {
+                            Label("Refresh", systemImage: "arrow.clockwise")
+                        }
+                    }
+                    .disabled(isRefreshing)
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
             }
+        }
+    }
+
+    private func triggerRefresh() {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        Task {
+            await browser.rescanActivePageMedia()
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            isRefreshing = false
         }
     }
 }
@@ -546,12 +739,39 @@ private struct BrowserAdvancedSheet: View {
 
                             Divider().overlay(tokens.border)
 
-                            Toggle(isOn: $browser.autoOpenVideoInCustomPlayer) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Label("Custom In-App Video Player", systemImage: "play.rectangle.fill")
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Label("User-Agent Profile", systemImage: "person.text.rectangle")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(tokens.textPrimary)
-                                    Text("Auto-open webpage videos in Bolt's player with direct HLS → MP4 download button")
+                                    Spacer()
+                                    Picker("UA", selection: $settings.userAgentPreset) {
+                                        ForEach(BrowserUserAgentPreset.allCases) { preset in
+                                            Text(preset.rawValue).tag(preset)
+                                        }
+                                    }
+                                    .pickerStyle(.menu)
+                                }
+                                Text(settings.effectiveUserAgent(desktopMode: browser.desktopModeEnabled))
+                                    .font(tokens.telemetryFont(size: 10, weight: .regular))
+                                    .foregroundStyle(tokens.textSecondary)
+                                    .lineLimit(2)
+                            }
+                            .onChange(of: settings.userAgentPreset) { _, _ in
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 150_000_000)
+                                    browser.webViews[browser.activeTabID]?.reload()
+                                }
+                            }
+
+                            Divider().overlay(tokens.border)
+
+                            Toggle(isOn: $browser.autoOpenVideoInCustomPlayer) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Label("Tap Video for Custom Player", systemImage: "play.rectangle.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(tokens.textPrimary)
+                                    Text("Videos stay playing on the page while scrolling; tap a video to open Bolt's fullscreen player & download button")
                                         .font(.caption)
                                         .foregroundStyle(tokens.textSecondary)
                                 }
@@ -834,7 +1054,7 @@ private struct FileGrabberSheet: View {
 
 private struct DownloadConfirmSheet: View {
     let initialPrompt: InterceptedDownloadPrompt
-    let onConfirm: (InterceptedDownloadPrompt, String, String?, Bool) -> Void
+    let onConfirm: (InterceptedDownloadPrompt, String, Bool) -> Void
     let onCancel: () -> Void
 
     @EnvironmentObject private var themeManager: ThemeManager
@@ -842,12 +1062,11 @@ private struct DownloadConfirmSheet: View {
     @StateObject private var browser = BoltBrowserStore.shared
 
     @State private var filename: String
-    @State private var expectedSHA256: String = ""
     @State private var boostEnabled: Bool = true
 
     init(
         initialPrompt: InterceptedDownloadPrompt,
-        onConfirm: @escaping (InterceptedDownloadPrompt, String, String?, Bool) -> Void,
+        onConfirm: @escaping (InterceptedDownloadPrompt, String, Bool) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.initialPrompt = initialPrompt
@@ -936,20 +1155,12 @@ private struct DownloadConfirmSheet: View {
                                     .foregroundStyle(tokens.textPrimary)
                             }
                             .tint(tokens.accent)
-
-                            TextField("Optional expected SHA-256 checksum", text: $expectedSHA256)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(tokens.telemetryFont(size: 11, weight: .regular))
-                                .foregroundStyle(tokens.textPrimary)
-                                .padding(10)
-                                .boltCard(tokens, elevated: true)
                         }
                         .padding(14)
                         .boltCard(tokens)
 
                         Button {
-                            onConfirm(prompt, filename, expectedSHA256.isEmpty ? nil : expectedSHA256, boostEnabled)
+                            onConfirm(prompt, filename, boostEnabled)
                         } label: {
                             HStack {
                                 Image(systemName: "arrow.down.circle.fill")
@@ -1209,10 +1420,10 @@ private struct BoltWebViewContainer: UIViewRepresentable {
     let initialURLString: String
     let adGuardEnabled: Bool
     let desktopMode: Bool
+    let customUserAgent: String?
+    let navigatorSpoofScript: String?
     @ObservedObject var store: BoltBrowserStore
     let onCompletedRefresh: () -> Void
-
-    private static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
 
     func makeCoordinator() -> Coordinator {
         Coordinator(store: store, onCompletedRefresh: onCompletedRefresh)
@@ -1233,32 +1444,19 @@ private struct BoltWebViewContainer: UIViewRepresentable {
         ucc.add(weakHandler, name: "boltMediaSniffer")
         ucc.add(weakHandler, name: "boltAdBlock")
 
-        let snifferScript = WKUserScript(
-            source: BoltBrowserStore.mediaSnifferScriptSource,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: false
-        )
-        ucc.addUserScript(snifferScript)
-
-        if adGuardEnabled {
-            let antiPopup = WKUserScript(
-                source: AdGuardRuleCompiler.antiPopupScriptSource,
-                injectionTime: .atDocumentStart,
-                forMainFrameOnly: false
-            )
-            ucc.addUserScript(antiPopup)
-        }
+        installUserScripts(on: ucc)
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsLinkPreview = true
-        webView.customUserAgent = desktopMode ? Self.desktopUA : nil
+        webView.customUserAgent = customUserAgent
 
         context.coordinator.tabID = tabID
         context.coordinator.appliedAdGuardState = adGuardEnabled
         context.coordinator.appliedDesktopMode = desktopMode
+        context.coordinator.appliedUserAgent = customUserAgent
         context.coordinator.adGuardEnabled = adGuardEnabled
         store.webViews[tabID] = webView
 
@@ -1266,41 +1464,56 @@ private struct BoltWebViewContainer: UIViewRepresentable {
             if adGuardEnabled, let list = await AdGuardRuleCompiler.shared.loadRuleList() {
                 webView.configuration.userContentController.add(list)
             }
-            if let url = URL(string: initialURLString) {
+            if initialURLString != BoltBrowserStore.homeURLString, let url = URL(string: initialURLString) {
                 webView.load(URLRequest(url: url))
             }
         }
         return webView
     }
 
+    private func installUserScripts(on ucc: WKUserContentController) {
+        if let navigatorSpoofScript {
+            ucc.addUserScript(WKUserScript(
+                source: navigatorSpoofScript,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false
+            ))
+        }
+        ucc.addUserScript(WKUserScript(
+            source: BoltBrowserStore.mediaSnifferScriptSource,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        ))
+        if adGuardEnabled {
+            ucc.addUserScript(WKUserScript(
+                source: AdGuardRuleCompiler.antiPopupScriptSource,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false
+            ))
+        }
+    }
+
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.adGuardEnabled = adGuardEnabled
 
-        if context.coordinator.appliedDesktopMode != desktopMode {
+        let needsUAUpdate = (context.coordinator.appliedDesktopMode != desktopMode)
+            || (context.coordinator.appliedUserAgent != customUserAgent)
+        let needsScriptRebuild = needsUAUpdate || (context.coordinator.appliedAdGuardState != adGuardEnabled)
+
+        if needsUAUpdate {
             context.coordinator.appliedDesktopMode = desktopMode
-            uiView.customUserAgent = desktopMode ? Self.desktopUA : nil
+            context.coordinator.appliedUserAgent = customUserAgent
+            uiView.customUserAgent = customUserAgent
         }
 
-        if context.coordinator.appliedAdGuardState != adGuardEnabled {
+        if needsScriptRebuild {
             context.coordinator.appliedAdGuardState = adGuardEnabled
             let ucc = uiView.configuration.userContentController
             ucc.removeAllUserScripts()
             ucc.removeAllContentRuleLists()
-
-            let snifferScript = WKUserScript(
-                source: BoltBrowserStore.mediaSnifferScriptSource,
-                injectionTime: .atDocumentStart,
-                forMainFrameOnly: false
-            )
-            ucc.addUserScript(snifferScript)
+            installUserScripts(on: ucc)
 
             if adGuardEnabled {
-                let antiPopup = WKUserScript(
-                    source: AdGuardRuleCompiler.antiPopupScriptSource,
-                    injectionTime: .atDocumentStart,
-                    forMainFrameOnly: false
-                )
-                ucc.addUserScript(antiPopup)
                 Task {
                     if let list = await AdGuardRuleCompiler.shared.loadRuleList() {
                         ucc.add(list)
@@ -1316,6 +1529,7 @@ private struct BoltWebViewContainer: UIViewRepresentable {
         var tabID: UUID = UUID()
         var appliedAdGuardState: Bool?
         var appliedDesktopMode: Bool?
+        var appliedUserAgent: String?
         var adGuardEnabled: Bool = true
 
         init(store: BoltBrowserStore, onCompletedRefresh: @escaping () -> Void) {
@@ -1362,15 +1576,30 @@ private struct BoltWebViewContainer: UIViewRepresentable {
             guard navigationAction.targetFrame == nil, let url = navigationAction.request.url else {
                 return nil
             }
+            let isUserActivated = (navigationAction.navigationType == .linkActivated || navigationAction.shouldPerformDownload)
             if adGuardEnabled {
                 let currentHost = webView.url?.host?.lowercased()
                 let targetHost = url.host?.lowercased()
-                if AdGuardRuleCompiler.isLikelyAdURL(url) || (currentHost != nil && targetHost != nil && currentHost != targetHost && url.scheme?.lowercased() != "magnet") {
+                let isDifferentHost = (currentHost != nil && targetHost != nil && currentHost != targetHost && url.scheme?.lowercased() != "magnet")
+                // Block known ad domains always, and block unrequested script popups across hosts —
+                // but allow user-tapped download links/buttons so download hosts work cleanly!
+                if AdGuardRuleCompiler.isLikelyAdURL(url) || (!isUserActivated && isDifferentHost) {
                     Task { @MainActor in
                         self.store.recordBlockedAd(tabID: self.tabID)
                     }
                     return nil
                 }
+            }
+            if navigationAction.shouldPerformDownload || BoltBrowserStore.looksLikeDownloadableFile(url: url) || url.scheme?.lowercased() == "magnet" {
+                Task { @MainActor in
+                    self.store.handleInterceptedDownload(
+                        url: url,
+                        suggestedFilename: url.lastPathComponent,
+                        mimeType: nil,
+                        onCompletedRefresh: self.onCompletedRefresh
+                    )
+                }
+                return nil
             }
             webView.load(URLRequest(url: url))
             return nil
@@ -1454,7 +1683,10 @@ private struct BoltWebViewContainer: UIViewRepresentable {
                 return
             }
 
-            if navigationAction.navigationType == .linkActivated, BoltBrowserStore.looksLikeDownloadableFile(url: url) {
+            let isDirectDownloadTap = navigationAction.shouldPerformDownload
+                || (navigationAction.navigationType == .linkActivated && BoltBrowserStore.looksLikeDownloadableFile(url: url))
+                || (navigationAction.targetFrame?.isMainFrame == true && BoltBrowserStore.looksLikeDownloadableFile(url: url))
+            if isDirectDownloadTap {
                 Task { @MainActor in
                     self.store.handleInterceptedDownload(
                         url: url,
@@ -1471,8 +1703,14 @@ private struct BoltWebViewContainer: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            let httpResp = navigationResponse.response as? HTTPURLResponse
+            let contentDisp = (httpResp?.value(forHTTPHeaderField: "Content-Disposition") ?? "").lowercased()
+            let isAttachment = contentDisp.contains("attachment")
+            let mime = navigationResponse.response.mimeType?.lowercased() ?? ""
+            let hasFileDisposition = contentDisp.contains("filename=") && !mime.contains("html")
+
             if let url = navigationResponse.response.url,
-               (!navigationResponse.canShowMIMEType || BoltBrowserStore.looksLikeDownloadableMIME(navigationResponse.response.mimeType)) {
+               (!navigationResponse.canShowMIMEType || BoltBrowserStore.looksLikeDownloadableMIME(navigationResponse.response.mimeType) || isAttachment || hasFileDisposition) {
                 Task { @MainActor in
                     self.store.handleInterceptedDownload(
                         url: url,
@@ -1509,6 +1747,7 @@ private struct SelectableURLTextField: UIViewRepresentable {
     let textColor: UIColor
     let placeholderColor: UIColor
     let tintColor: UIColor
+    let focusTrigger: Int
     let onSubmit: () -> Void
     let onShare: (URL) -> Void
 
@@ -1523,7 +1762,7 @@ private struct SelectableURLTextField: UIViewRepresentable {
         tf.autocapitalizationType = .none
         tf.autocorrectionType = .no
         tf.spellCheckingType = .no
-        tf.keyboardType = .URL
+        tf.keyboardType = .webSearch
         tf.returnKeyType = .go
         tf.clearButtonMode = .whileEditing
         tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -1543,6 +1782,12 @@ private struct SelectableURLTextField: UIViewRepresentable {
         if !uiView.isFirstResponder && uiView.text != text {
             uiView.text = text
         }
+        if context.coordinator.lastFocusTrigger != focusTrigger {
+            context.coordinator.lastFocusTrigger = focusTrigger
+            DispatchQueue.main.async {
+                uiView.becomeFirstResponder()
+            }
+        }
         applyAppearance(uiView)
     }
 
@@ -1558,6 +1803,7 @@ private struct SelectableURLTextField: UIViewRepresentable {
     final class Coordinator: NSObject, UITextFieldDelegate, UIEditMenuInteractionDelegate {
         var parent: SelectableURLTextField
         var editMenuInteraction: UIEditMenuInteraction?
+        var lastFocusTrigger: Int = 0
 
         init(parent: SelectableURLTextField) {
             self.parent = parent

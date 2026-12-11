@@ -160,6 +160,8 @@ public struct DownloadItem: Identifiable, Codable, Equatable {
     public var torrentStats: TorrentLiveStats?
     public var resumeDataPath: String?
     public var hlsStatusText: String?
+    public var cookieHeader: String?
+    public var userAgent: String?
 
     public var combinedBytesPerSec: Double {
         wifiBytesPerSec + cellularBytesPerSec
@@ -198,7 +200,9 @@ public struct DownloadItem: Identifiable, Codable, Equatable {
         supportsByteRanges: Bool = false,
         partsTargetCount: Int = 8,
         expectedSHA256: String? = nil,
-        localRelativePath: String? = nil
+        localRelativePath: String? = nil,
+        cookieHeader: String? = nil,
+        userAgent: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -229,6 +233,8 @@ public struct DownloadItem: Identifiable, Codable, Equatable {
         self.chunks = []
         self.torrentStats = kind == .torrent ? TorrentLiveStats() : nil
         self.resumeDataPath = nil
+        self.cookieHeader = cookieHeader
+        self.userAgent = userAgent
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -239,7 +245,7 @@ public struct DownloadItem: Identifiable, Codable, Equatable {
         case localRelativePath, exportedLocationName, errorMessage, createdAt, updatedAt
         case supportsByteRanges, eTag, lastModified, partsTargetCount
         case accumulatedElapsedSeconds, activeRunStartedAt
-        case chunks, torrentStats, resumeDataPath, hlsStatusText
+        case chunks, torrentStats, resumeDataPath, hlsStatusText, cookieHeader, userAgent
     }
 
     public init(from decoder: Decoder) throws {
@@ -274,5 +280,39 @@ public struct DownloadItem: Identifiable, Codable, Equatable {
         torrentStats = try c.decodeIfPresent(TorrentLiveStats.self, forKey: .torrentStats)
         resumeDataPath = try c.decodeIfPresent(String.self, forKey: .resumeDataPath)
         hlsStatusText = try c.decodeIfPresent(String.self, forKey: .hlsStatusText)
+        cookieHeader = try c.decodeIfPresent(String.self, forKey: .cookieHeader)
+        userAgent = try c.decodeIfPresent(String.self, forKey: .userAgent)
+    }
+}
+
+public struct DeviceStorageInfo: Sendable {
+    public let availableBytes: Int64
+    public let totalBytes: Int64
+
+    public var usedFraction: Double {
+        guard totalBytes > 0 else { return 0 }
+        let used = max(0, totalBytes - availableBytes)
+        return min(1.0, Double(used) / Double(totalBytes))
+    }
+
+    public var availableFormatted: String {
+        ByteCountFormatter.string(fromByteCount: availableBytes, countStyle: .file)
+    }
+
+    public var totalFormatted: String {
+        ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+    }
+
+    public static func current() -> DeviceStorageInfo {
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        let vals = try? home.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey,
+            .volumeTotalCapacityKey
+        ])
+        let avail = vals?.volumeAvailableCapacityForImportantUsage
+            ?? Int64(vals?.volumeAvailableCapacity ?? 0)
+        let total = Int64(vals?.volumeTotalCapacity ?? 0)
+        return DeviceStorageInfo(availableBytes: max(0, avail), totalBytes: max(avail, total))
     }
 }

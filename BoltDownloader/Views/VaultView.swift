@@ -20,15 +20,16 @@ private enum VaultGrouping: String, CaseIterable, Identifiable {
 }
 
 struct VaultView: View {
+    var embedNavigationStack: Bool = true
+
     @EnvironmentObject private var themeManager: ThemeManager
     @EnvironmentObject private var coordinator: DownloadCoordinator
     @EnvironmentObject private var settings: AppSettings
 
     @State private var previewURL: URL?
     @State private var playingMedia: PlayableMediaSource?
-    @State private var verifyTarget: DownloadItem?
-    @State private var expectedHashInput: String = ""
     @State private var pendingExportItemID: UUID?
+    @State private var deleteTargetItem: DownloadItem?
     @State private var showingFolderPicker = false
     @State private var sortOption: VaultSortOption = .dateNewest
     @State private var grouping: VaultGrouping = .none
@@ -80,12 +81,20 @@ struct VaultView: View {
 
     var body: some View {
         let tokens = themeManager.tokens
+        if embedNavigationStack {
+            NavigationStack {
+                vaultMainContent(tokens)
+            }
+        } else {
+            vaultMainContent(tokens)
+        }
+    }
 
-        NavigationStack {
-            ZStack {
-                tokens.background.ignoresSafeArea()
+    private func vaultMainContent(_ tokens: BoltThemeTokens) -> some View {
+        ZStack {
+            tokens.background.ignoresSafeArea()
 
-                ScrollView {
+            ScrollView {
                     VStack(spacing: 12) {
                         HStack(spacing: 8) {
                             Menu {
@@ -164,22 +173,29 @@ struct VaultView: View {
             .sheet(item: $playingMedia) { media in
                 CustomMediaPlayerSheet(source: media, onGoToDownloads: {})
             }
-            .alert("SHA-256 Verification", isPresented: Binding(
-                get: { verifyTarget != nil },
-                set: { if !$0 { verifyTarget = nil } }
-            )) {
-                TextField("Optional expected 64-hex SHA-256", text: $expectedHashInput)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                Button("Compute & Verify") {
-                    if let target = verifyTarget {
-                        coordinator.verifySHA256(id: target.id, expectedHex: expectedHashInput.isEmpty ? nil : expectedHashInput)
+            .confirmationDialog(
+                "Delete \"\(deleteTargetItem?.title ?? "File")\"?",
+                isPresented: Binding(
+                    get: { deleteTargetItem != nil },
+                    set: { if !$0 { deleteTargetItem = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let target = deleteTargetItem {
+                    Button("Delete File & Task", role: .destructive) {
+                        coordinator.delete(id: target.id, removeFiles: true)
+                        deleteTargetItem = nil
                     }
-                    verifyTarget = nil
+                    Button("Remove from List Only (Keep File)") {
+                        coordinator.delete(id: target.id, removeFiles: false)
+                        deleteTargetItem = nil
+                    }
                 }
-                Button("Cancel", role: .cancel) { verifyTarget = nil }
+                Button("Cancel", role: .cancel) {
+                    deleteTargetItem = nil
+                }
             } message: {
-                Text("Leave blank to compute the file's SHA-256 checksum, or paste a hash to compare.")
+                Text("Delete the file permanently from device storage or keep the file and remove only the task entry.")
             }
             .fileImporter(
                 isPresented: $showingFolderPicker,
@@ -199,7 +215,6 @@ struct VaultView: View {
                 }
                 pendingExportItemID = nil
             }
-        }
     }
 
     private func vaultCard(_ item: DownloadItem, tokens: BoltThemeTokens) -> some View {
@@ -226,15 +241,21 @@ struct VaultView: View {
                         .foregroundStyle(tokens.textSecondary)
                 }
                 Spacer()
-                if let fileURL {
-                    ShareLink(item: fileURL) {
-                        Image(systemName: "square.and.arrow.up")
-                            .foregroundStyle(tokens.accent)
+                HStack(spacing: 12) {
+                    if let fileURL {
+                        ShareLink(item: fileURL) {
+                            Image(systemName: "square.and.arrow.up")
+                                .foregroundStyle(tokens.accent)
+                        }
+                    }
+                    Button {
+                        deleteTargetItem = item
+                    } label: {
+                        Image(systemName: "trash")
+                            .foregroundStyle(tokens.danger)
                     }
                 }
             }
-
-            shaSummaryView(item.sha256Status, tokens: tokens)
 
             if let exportPct = coordinator.exportProgressByID[item.id] {
                 VStack(alignment: .leading, spacing: 4) {
@@ -280,16 +301,6 @@ struct VaultView: View {
                 }
 
                 Button {
-                    verifyTarget = item
-                    expectedHashInput = item.expectedSHA256 ?? ""
-                } label: {
-                    Label("SHA-256", systemImage: "checkmark.shield")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-
-                Button {
                     if let bookmark = settings.usbExportBookmark {
                         coordinator.exportToUSB(id: item.id, bookmarkData: bookmark)
                     } else {
@@ -307,57 +318,5 @@ struct VaultView: View {
         }
         .padding(14)
         .boltCard(tokens)
-    }
-
-    @ViewBuilder
-    private func shaSummaryView(_ status: SHA256Status, tokens: BoltThemeTokens) -> some View {
-        switch status {
-        case .none:
-            EmptyView()
-        case .pending:
-            Text("SHA-256 computation queued...")
-                .font(.caption2)
-                .foregroundStyle(tokens.warning)
-        case .verified(let hash):
-            VStack(alignment: .leading, spacing: 2) {
-                Label("SHA-256 Verified Match", systemImage: "checkmark.seal.fill")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(tokens.success)
-                Text(hash)
-                    .font(tokens.telemetryFont(size: 10, weight: .regular))
-                    .foregroundStyle(tokens.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-        case .computedOnly(let hash):
-            VStack(alignment: .leading, spacing: 2) {
-                Text("SHA-256 Digest (tap to copy)")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(tokens.textSecondary)
-                Text(hash)
-                    .font(tokens.telemetryFont(size: 10, weight: .regular))
-                    .foregroundStyle(tokens.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .onTapGesture {
-                        UIPasteboard.general.string = hash
-                        coordinator.bannerMessage = "SHA-256 copied to clipboard."
-                    }
-            }
-        case .mismatch(let expected, let actual):
-            VStack(alignment: .leading, spacing: 2) {
-                Label("SHA-256 MISMATCH", systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(tokens.danger)
-                Text("Expected: \(expected)")
-                    .font(tokens.telemetryFont(size: 9, weight: .regular))
-                    .foregroundStyle(tokens.textSecondary)
-                    .lineLimit(1)
-                Text("Actual:   \(actual)")
-                    .font(tokens.telemetryFont(size: 9, weight: .regular))
-                    .foregroundStyle(tokens.danger)
-                    .lineLimit(1)
-            }
-        }
     }
 }

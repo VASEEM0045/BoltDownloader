@@ -32,6 +32,12 @@ struct TorrentDetailSheet: View {
                                     statCell(title: "Peers / Seeds", value: "\(stats.peersConnected) / \(stats.seedsConnected)", color: tokens.textPrimary, tokens: tokens)
                                     statCell(title: "State", value: stats.stateString, color: tokens.accent, tokens: tokens)
                                 }
+                                if settings.disableTorrentSeedingPermanently {
+                                    Label("Seeding Disabled Permanently (Download-Only Rule Active)", systemImage: "shield.checkmark.fill")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(tokens.success)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                                 Text("InfoHash: \(stats.infoHash)")
                                     .font(tokens.telemetryFont(size: 11, weight: .regular))
                                     .foregroundStyle(tokens.textSecondary)

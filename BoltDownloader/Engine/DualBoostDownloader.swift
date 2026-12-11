@@ -91,10 +91,24 @@ public struct RemoteFileProbeResult: Sendable {
         }
     }
 
-    public static func inspect(url: URL) async throws -> RemoteFileProbeResult {
+    public static func inspect(
+        url: URL,
+        userAgent: String? = nil,
+        referrerURL: String? = nil,
+        cookieHeader: String? = nil
+    ) async throws -> RemoteFileProbeResult {
+        let effectiveUA = userAgent ?? BrowserUserAgentPreset.chromeIOS.userAgentString
         var req = URLRequest(url: url)
         req.httpMethod = "HEAD"
         req.timeoutInterval = 15
+        req.setValue(effectiveUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("*/*", forHTTPHeaderField: "Accept")
+        if let referrerURL, !referrerURL.isEmpty {
+            req.setValue(referrerURL, forHTTPHeaderField: "Referer")
+        }
+        if let cookieHeader, !cookieHeader.isEmpty {
+            req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
 
         if let (_, response) = try? await URLSession.shared.data(for: req),
            let http = response as? HTTPURLResponse,
@@ -120,6 +134,14 @@ public struct RemoteFileProbeResult: Sendable {
         var rangeReq = URLRequest(url: url)
         rangeReq.httpMethod = "GET"
         rangeReq.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        rangeReq.setValue(effectiveUA, forHTTPHeaderField: "User-Agent")
+        rangeReq.setValue("*/*", forHTTPHeaderField: "Accept")
+        if let referrerURL, !referrerURL.isEmpty {
+            rangeReq.setValue(referrerURL, forHTTPHeaderField: "Referer")
+        }
+        if let cookieHeader, !cookieHeader.isEmpty {
+            rangeReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
         rangeReq.timeoutInterval = 15
 
         let rHttp = try await HeaderOnlyProbeDelegate().probe(request: rangeReq)
@@ -267,6 +289,9 @@ public actor DualBoostJob {
     private let partsTargetCount: Int
     private let wifiMaxStreams: Int
     private let cellularMaxStreams: Int
+    private let userAgent: String
+    private let referrerURL: String?
+    private let cookieHeader: String?
 
     private var chunks: [ChunkProgressRecord] = []
     private var totalBytes: Int64 = 0
@@ -318,7 +343,10 @@ public actor DualBoostJob {
         partsTargetCount: Int,
         wifiMaxStreams: Int,
         cellularMaxStreams: Int,
-        priorChunks: [ChunkProgressRecord] = []
+        priorChunks: [ChunkProgressRecord] = [],
+        userAgent: String? = nil,
+        referrerURL: String? = nil,
+        cookieHeader: String? = nil
     ) {
         self.id = id
         self.currentURL = url
@@ -328,6 +356,9 @@ public actor DualBoostJob {
         self.wifiMaxStreams = wifiMaxStreams
         self.cellularMaxStreams = cellularMaxStreams
         self.chunks = priorChunks
+        self.userAgent = userAgent ?? BrowserUserAgentPreset.chromeIOS.userAgentString
+        self.referrerURL = referrerURL
+        self.cookieHeader = cookieHeader
         self.stagingFileURL = StoragePaths.stagingDirectory.appendingPathComponent("\(id.uuidString).boltpart")
         self.checkpointURL = StoragePaths.stagingDirectory.appendingPathComponent("\(id.uuidString).boltmeta")
     }
@@ -373,7 +404,12 @@ public actor DualBoostJob {
         while true {
             if isCancelled { throw BoostError.cancelled }
             do {
-                return try await RemoteFileProbeResult.inspect(url: url)
+                return try await RemoteFileProbeResult.inspect(
+                    url: url,
+                    userAgent: userAgent,
+                    referrerURL: referrerURL,
+                    cookieHeader: cookieHeader
+                )
             } catch {
                 attempts += 1
                 if !Self.isTransientNetworkError(error) || attempts >= 6 {
@@ -602,6 +638,17 @@ public actor DualBoostJob {
         }
     }
 
+    private func applyBrowserHeaders(to req: inout URLRequest) {
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("*/*", forHTTPHeaderField: "Accept")
+        if let referrerURL, !referrerURL.isEmpty {
+            req.setValue(referrerURL, forHTTPHeaderField: "Referer")
+        }
+        if let cookieHeader, !cookieHeader.isEmpty {
+            req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
+    }
+
     private func fetchChunkViaURLSession(
         session: URLSession,
         rangeStart: Int64,
@@ -611,6 +658,7 @@ public actor DualBoostJob {
     ) async throws {
         var req = URLRequest(url: currentURL)
         req.setValue("bytes=\(rangeStart)-\(rangeEnd)", forHTTPHeaderField: "Range")
+        applyBrowserHeaders(to: &req)
         let (bytes, response) = try await session.bytes(for: req)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw BoostError.badHTTPStatus(http.statusCode)
@@ -688,13 +736,21 @@ public actor DualBoostJob {
             return p
         }()
         let hostHeader = currentURL.port != nil ? "\(host):\(portValue)" : host
-        let requestText =
-            "GET \(pathWithQuery) HTTP/1.1\r\n" +
-            "Host: \(hostHeader)\r\n" +
-            "Range: bytes=\(rangeStart)-\(rangeEnd)\r\n" +
-            "User-Agent: BoltDownloader/1.0\r\n" +
-            "Accept: */*\r\n" +
-            "Connection: close\r\n\r\n"
+        var headerLines = [
+            "GET \(pathWithQuery) HTTP/1.1",
+            "Host: \(hostHeader)",
+            "Range: bytes=\(rangeStart)-\(rangeEnd)",
+            "User-Agent: \(userAgent)",
+            "Accept: */*"
+        ]
+        if let referrerURL, !referrerURL.isEmpty {
+            headerLines.append("Referer: \(referrerURL)")
+        }
+        if let cookieHeader, !cookieHeader.isEmpty {
+            headerLines.append("Cookie: \(cookieHeader)")
+        }
+        headerLines.append("Connection: close")
+        let requestText = headerLines.joined(separator: "\r\n") + "\r\n\r\n"
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             connection.send(content: Data(requestText.utf8), completion: .contentProcessed { err in
@@ -767,7 +823,8 @@ public actor DualBoostJob {
         var attempts = 0
         while !isCancelled {
             do {
-                let req = URLRequest(url: currentURL)
+                var req = URLRequest(url: currentURL)
+                applyBrowserHeaders(to: &req)
                 let (bytes, response) = try await resilientSession.bytes(for: req)
                 if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                     throw BoostError.badHTTPStatus(http.statusCode)

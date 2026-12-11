@@ -9,7 +9,6 @@ struct AddTransferSheet: View {
 
     @State private var inputURL: String = ""
     @State private var referrerURL: String = ""
-    @State private var expectedSHA256: String = ""
     @State private var boostEnabled: Bool = true
     @State private var showingTorrentPicker = false
 
@@ -89,19 +88,6 @@ struct AddTransferSheet: View {
                                         .padding(10)
                                         .boltCard(tokens, elevated: true)
                                 }
-
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text("Expected SHA-256 (Optional)")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(tokens.textSecondary)
-                                    TextField("64-character hex or .sha256 line", text: $expectedSHA256)
-                                        .textInputAutocapitalization(.never)
-                                        .autocorrectionDisabled()
-                                        .font(tokens.telemetryFont(size: 12, weight: .regular))
-                                        .foregroundStyle(tokens.textPrimary)
-                                        .padding(10)
-                                        .boltCard(tokens, elevated: true)
-                                }
                             }
                             .padding(14)
                             .boltCard(tokens)
@@ -110,17 +96,16 @@ struct AddTransferSheet: View {
                         Button {
                             let cleanInput = inputURL.trimmingCharacters(in: .whitespacesAndNewlines)
                             let isMagnet = cleanInput.lowercased().hasPrefix("magnet:")
-                            let sha = expectedSHA256.isEmpty ? nil : expectedSHA256
                             let ref = referrerURL.isEmpty ? nil : referrerURL
                             let boost = boostEnabled
                             dismiss()
                             if isMagnet {
                                 Task { @MainActor in
                                     try? await Task.sleep(nanoseconds: 350_000_000)
-                                    coordinator.addInput(cleanInput, expectedSHA256: sha, boostEnabled: boost, referrerURL: ref)
+                                    coordinator.addInput(cleanInput, expectedSHA256: nil, boostEnabled: boost, referrerURL: ref)
                                 }
                             } else {
-                                coordinator.addInput(cleanInput, expectedSHA256: sha, boostEnabled: boost, referrerURL: ref)
+                                coordinator.addInput(cleanInput, expectedSHA256: nil, boostEnabled: boost, referrerURL: ref)
                             }
                         } label: {
                             HStack {

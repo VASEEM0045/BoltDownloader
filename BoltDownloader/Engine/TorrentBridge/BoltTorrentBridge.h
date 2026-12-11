@@ -64,6 +64,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)removeTorrentWithHash:(NSString *)infoHash deleteFiles:(BOOL)deleteFiles;
 - (void)setFilePriority:(NSInteger)priority atIndex:(NSInteger)index forHash:(NSString *)infoHash;
 - (void)requestSaveResumeDataForHash:(NSString *)infoHash;
+- (void)setDisableSeedingPermanently:(BOOL)disabled;
 - (void)pollAlertsWithResumeCallback:(void (^)(NSString *infoHash, NSData *resumeData))resumeCallback;
 - (NSArray<BoltTorrentStatus *> *)allStatuses;
 - (void)shutdown;
