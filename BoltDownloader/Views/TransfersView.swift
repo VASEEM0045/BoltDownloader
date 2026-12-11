@@ -699,64 +699,60 @@ private struct MarqueeText: View {
     }
 
     var body: some View {
-        ZStack(alignment: .leading) {
-            // Intrinsic row height anchor constrained to parent width
-            Text(text)
-                .font(font)
-                .lineLimit(1)
-                .opacity(0)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    GeometryReader { geo in
-                        Color.clear
-                            .onAppear { containerWidth = geo.size.width }
-                            .onChange(of: geo.size.width) { _, w in containerWidth = w }
-                    }
-                )
-                .background(
-                    Text(text)
-                        .font(font)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .hidden()
-                        .background(
-                            GeometryReader { tGeo in
-                                Color.clear
-                                    .onAppear { textWidth = tGeo.size.width }
-                                    .onChange(of: tGeo.size.width) { _, w in textWidth = w }
-                            }
-                        )
-                )
-
-            if shouldScroll {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-                    let offset = currentOffset(at: context.date)
-                    HStack(spacing: gap) {
-                        Text(text)
-                            .font(font)
-                            .foregroundStyle(color)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                        Text(text)
-                            .font(font)
-                            .foregroundStyle(color)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .offset(x: offset)
+        Text(text)
+            .font(font)
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .opacity(shouldScroll ? 0 : 1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { containerWidth = geo.size.width }
+                        .onChange(of: geo.size.width) { _, w in containerWidth = w }
                 }
-            } else {
+            )
+            .overlay(alignment: .leading) {
                 Text(text)
                     .font(font)
-                    .foregroundStyle(color)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .hidden()
+                    .allowsHitTesting(false)
+                    .background(
+                        GeometryReader { tGeo in
+                            Color.clear
+                                .onAppear { textWidth = tGeo.size.width }
+                                .onChange(of: tGeo.size.width) { _, w in textWidth = w }
+                        }
+                    )
             }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .clipped()
-        .onChange(of: text) { _, _ in
-            startDate = Date()
-        }
+            .overlay(alignment: .leading) {
+                if shouldScroll {
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                        let offset = currentOffset(at: context.date)
+                        HStack(spacing: gap) {
+                            Text(text)
+                                .font(font)
+                                .foregroundStyle(color)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                            Text(text)
+                                .font(font)
+                                .foregroundStyle(color)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .offset(x: offset)
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+            .clipped()
+            .onChange(of: text) { _, _ in
+                startDate = Date()
+            }
     }
 
     private func currentOffset(at date: Date) -> CGFloat {

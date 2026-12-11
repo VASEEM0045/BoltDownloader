@@ -85,6 +85,49 @@ struct BrowserView: View {
                             )
                             .zIndex(2)
                         }
+
+                        if !browser.isShowingHomePage && browser.isToolbarCollapsed {
+                            VStack {
+                                Spacer()
+                                HStack {
+                                    Spacer()
+                                    Button {
+                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                            browser.isToolbarCollapsed = false
+                                        }
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "chevron.up")
+                                                .font(.system(size: 11, weight: .bold))
+                                            if let host = URL(string: currentURL)?.host, !host.isEmpty {
+                                                Text(host)
+                                                    .font(tokens.telemetryFont(size: 10, weight: .semibold))
+                                                    .lineLimit(1)
+                                            }
+                                            if mediaCount > 0 {
+                                                Circle()
+                                                    .fill(tokens.accent)
+                                                    .frame(width: 6, height: 6)
+                                            }
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(.ultraThinMaterial)
+                                        .foregroundStyle(tokens.textPrimary)
+                                        .clipShape(Capsule(style: .continuous))
+                                        .overlay(
+                                            Capsule(style: .continuous)
+                                                .strokeBorder(tokens.border, lineWidth: 1)
+                                        )
+                                        .shadow(color: .black.opacity(0.28), radius: 8, y: 3)
+                                    }
+                                    .padding(.trailing, 14)
+                                    .padding(.bottom, 10)
+                                }
+                            }
+                            .zIndex(3)
+                            .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -95,8 +138,9 @@ struct BrowserView: View {
                             .padding(.bottom, 4)
                     }
 
-                    // Bottom Omnibar + Nav & Tab Bar (Screenshot-Matched Layout)
-                    VStack(spacing: 8) {
+                    // Bottom Omnibar + Nav & Tab Bar (Smart Auto-Hide on Scroll for Full Page View)
+                    if browser.isShowingHomePage || !browser.isToolbarCollapsed {
+                        VStack(spacing: 8) {
                         // Row 1: Pill URL / Search Bar
                         HStack(spacing: 8) {
                             Image(systemName: "globe")
@@ -240,10 +284,12 @@ struct BrowserView: View {
                             Capsule(style: .continuous)
                                 .strokeBorder(tokens.border, lineWidth: 1)
                         )
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.top, 6)
+                        .padding(.bottom, 8)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 6)
-                    .padding(.bottom, 8)
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
@@ -1433,6 +1479,7 @@ private struct BoltWebViewContainer: UIViewRepresentable {
         if let existing = store.webViews[tabID] {
             existing.navigationDelegate = context.coordinator
             existing.uiDelegate = context.coordinator
+            existing.scrollView.delegate = context.coordinator
             context.coordinator.tabID = tabID
             return existing
         }
@@ -1449,6 +1496,7 @@ private struct BoltWebViewContainer: UIViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
+        webView.scrollView.delegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsLinkPreview = true
         webView.customUserAgent = customUserAgent
@@ -1523,7 +1571,7 @@ private struct BoltWebViewContainer: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIScrollViewDelegate {
         let store: BoltBrowserStore
         let onCompletedRefresh: () -> Void
         var tabID: UUID = UUID()
@@ -1531,10 +1579,53 @@ private struct BoltWebViewContainer: UIViewRepresentable {
         var appliedDesktopMode: Bool?
         var appliedUserAgent: String?
         var adGuardEnabled: Bool = true
+        private var lastScrollOffsetY: CGFloat = 0
 
         init(store: BoltBrowserStore, onCompletedRefresh: @escaping () -> Void) {
             self.store = store
             self.onCompletedRefresh = onCompletedRefresh
+        }
+
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            lastScrollOffsetY = scrollView.contentOffset.y
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            let y = scrollView.contentOffset.y
+            let delta = y - lastScrollOffsetY
+            let contentHeight = scrollView.contentSize.height
+            let frameHeight = scrollView.bounds.height
+
+            guard contentHeight > frameHeight + 80 else {
+                lastScrollOffsetY = y
+                return
+            }
+
+            if y <= 10 {
+                Task { @MainActor in
+                    guard !self.store.isShowingHomePage, self.store.isToolbarCollapsed else { return }
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        self.store.isToolbarCollapsed = false
+                    }
+                }
+            } else if scrollView.isDragging || scrollView.isTracking {
+                if delta > 14 && y > 44 {
+                    Task { @MainActor in
+                        guard !self.store.isShowingHomePage, !self.store.isToolbarCollapsed else { return }
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            self.store.isToolbarCollapsed = true
+                        }
+                    }
+                } else if delta < -10 {
+                    Task { @MainActor in
+                        guard !self.store.isShowingHomePage, self.store.isToolbarCollapsed else { return }
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            self.store.isToolbarCollapsed = false
+                        }
+                    }
+                }
+            }
+            lastScrollOffsetY = y
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -1576,21 +1667,12 @@ private struct BoltWebViewContainer: UIViewRepresentable {
             guard navigationAction.targetFrame == nil, let url = navigationAction.request.url else {
                 return nil
             }
-            let isUserActivated = (navigationAction.navigationType == .linkActivated || navigationAction.shouldPerformDownload)
-            if adGuardEnabled {
-                let currentHost = webView.url?.host?.lowercased()
-                let targetHost = url.host?.lowercased()
-                let isDifferentHost = (currentHost != nil && targetHost != nil && currentHost != targetHost && url.scheme?.lowercased() != "magnet")
-                // Block known ad domains always, and block unrequested script popups across hosts —
-                // but allow user-tapped download links/buttons so download hosts work cleanly!
-                if AdGuardRuleCompiler.isLikelyAdURL(url) || (!isUserActivated && isDifferentHost) {
-                    Task { @MainActor in
-                        self.store.recordBlockedAd(tabID: self.tabID)
-                    }
-                    return nil
-                }
+            let scheme = url.scheme?.lowercased() ?? ""
+            guard scheme == "http" || scheme == "https" || scheme == "magnet" else {
+                // Ignore transient about:blank windows so current page never blanks back to Homepage
+                return nil
             }
-            if navigationAction.shouldPerformDownload || BoltBrowserStore.looksLikeDownloadableFile(url: url) || url.scheme?.lowercased() == "magnet" {
+            if scheme == "magnet" || navigationAction.shouldPerformDownload || BoltBrowserStore.looksLikeDownloadableFile(url: url) {
                 Task { @MainActor in
                     self.store.handleInterceptedDownload(
                         url: url,
@@ -1600,6 +1682,20 @@ private struct BoltWebViewContainer: UIViewRepresentable {
                     )
                 }
                 return nil
+            }
+            let lower = url.absoluteString.lowercased()
+            let looksLikeDownloadRoute = lower.contains("/download") || lower.contains("/dl/") || lower.contains("getfile") || lower.contains("attachment")
+            let isUserActivated = (navigationAction.navigationType == .linkActivated || navigationAction.shouldPerformDownload)
+            if adGuardEnabled {
+                let currentHost = webView.url?.host?.lowercased()
+                let targetHost = url.host?.lowercased()
+                let isDifferentHost = (currentHost != nil && targetHost != nil && currentHost != targetHost)
+                if AdGuardRuleCompiler.isLikelyAdURL(url) || (!isUserActivated && !looksLikeDownloadRoute && isDifferentHost) {
+                    Task { @MainActor in
+                        self.store.recordBlockedAd(tabID: self.tabID)
+                    }
+                    return nil
+                }
             }
             webView.load(URLRequest(url: url))
             return nil

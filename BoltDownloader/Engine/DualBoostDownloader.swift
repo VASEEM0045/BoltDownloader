@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Security
 
 public final class InterfaceAvailabilityMonitor: ObservableObject {
     public static let shared = InterfaceAvailabilityMonitor()
@@ -8,21 +9,33 @@ public final class InterfaceAvailabilityMonitor: ObservableObject {
     @Published public private(set) var cellularAvailable: Bool = false
     @Published public private(set) var anyNetworkAvailable: Bool = false
 
-    private let monitor = NWPathMonitor()
+    private let generalMonitor = NWPathMonitor()
+    private let wifiMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
+    private let cellularMonitor = NWPathMonitor(requiredInterfaceType: .cellular)
     private let queue = DispatchQueue(label: "com.vntm.bolt.pathmonitor")
 
     private init() {
-        monitor.pathUpdateHandler = { [weak self] path in
+        generalMonitor.pathUpdateHandler = { [weak self] path in
             let satisfied = (path.status == .satisfied)
-            let wifi = satisfied && path.availableInterfaces.contains { $0.type == .wifi }
-            let cell = satisfied && path.availableInterfaces.contains { $0.type == .cellular }
             Task { @MainActor [weak self] in
-                self?.wifiAvailable = wifi
-                self?.cellularAvailable = cell
                 self?.anyNetworkAvailable = satisfied
             }
         }
-        monitor.start(queue: queue)
+        wifiMonitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = (path.status == .satisfied)
+            Task { @MainActor [weak self] in
+                self?.wifiAvailable = satisfied
+            }
+        }
+        cellularMonitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = (path.status == .satisfied)
+            Task { @MainActor [weak self] in
+                self?.cellularAvailable = satisfied
+            }
+        }
+        generalMonitor.start(queue: queue)
+        wifiMonitor.start(queue: queue)
+        cellularMonitor.start(queue: queue)
     }
 }
 
@@ -576,6 +589,7 @@ public actor DualBoostJob {
     }
 
     private func workerLoop(lane: ChunkLaneState, preferStrictWifi: Bool, writer: RandomAccessStagingFile) async throws {
+        var cellErrorCount = 0
         while !isCancelled {
             guard let idx = nextPendingChunkIndex(for: lane) else {
                 return
@@ -612,6 +626,7 @@ public actor DualBoostJob {
                     ) { delta in
                         await self.markChunkProgress(index: idx, deltaBytes: delta, lane: .cellularActive)
                     }
+                    cellErrorCount = 0
                 }
 
                 if lane == .wifiActive { activeWifiCount = max(0, activeWifiCount - 1) } else { activeCellCount = max(0, activeCellCount - 1) }
@@ -623,7 +638,12 @@ public actor DualBoostJob {
                 if isCancelled { throw BoostError.cancelled }
 
                 if lane == .cellularActive {
-                    // If cellular socket dropped on app-switch or unsupported HTTP/1.1, yield cleanly so resilient URLSession completes it
+                    cellErrorCount += 1
+                    if cellErrorCount < 3 {
+                        try? await Task.sleep(nanoseconds: UInt64(cellErrorCount) * 500_000_000)
+                        continue
+                    }
+                    // Yield after retries so Wi-Fi/resilient URLSession finishes the chunk seamlessly
                     return
                 }
 
@@ -691,14 +711,44 @@ public actor DualBoostJob {
         writer: RandomAccessStagingFile,
         onBytes: @escaping @Sendable (Int64) async -> Void
     ) async throws {
-        guard let host = currentURL.host else { throw BoostError.invalidURL }
-        let isHTTPS = currentURL.scheme?.lowercased() == "https"
-        let portValue = currentURL.port ?? (isHTTPS ? 443 : 80)
+        var targetURL = currentURL
+        for _ in 0..<4 {
+            let redirectURL = try await fetchCellularRangeSingleHop(
+                url: targetURL,
+                chunkID: chunkID,
+                rangeStart: rangeStart,
+                rangeEnd: rangeEnd,
+                writer: writer,
+                onBytes: onBytes
+            )
+            if let next = redirectURL {
+                targetURL = next
+                continue
+            }
+            return
+        }
+        throw BoostError.cellularRedirectOrUnsupported
+    }
+
+    private func fetchCellularRangeSingleHop(
+        url: URL,
+        chunkID: Int,
+        rangeStart: Int64,
+        rangeEnd: Int64,
+        writer: RandomAccessStagingFile,
+        onBytes: @escaping @Sendable (Int64) async -> Void
+    ) async throws -> URL? {
+        guard let host = url.host else { throw BoostError.invalidURL }
+        let isHTTPS = url.scheme?.lowercased() == "https"
+        let portValue = url.port ?? (isHTTPS ? 443 : 80)
         guard let nwPort = NWEndpoint.Port(rawValue: UInt16(portValue)) else { throw BoostError.invalidURL }
 
         let params: NWParameters
         if isHTTPS {
-            params = NWParameters(tls: NWProtocolTLS.Options(), tcp: NWProtocolTCP.Options())
+            let tlsOptions = NWProtocolTLS.Options()
+            sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, host)
+            sec_protocol_options_add_tls_application_protocol(tlsOptions.securityProtocolOptions, "http/1.1")
+            params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
         } else {
             params = NWParameters.tcp
         }
@@ -731,11 +781,11 @@ public actor DualBoostJob {
         defer { connection.cancel() }
 
         let pathWithQuery: String = {
-            let p = currentURL.path.isEmpty ? "/" : currentURL.path
-            if let q = currentURL.query, !q.isEmpty { return "\(p)?\(q)" }
+            let p = url.path.isEmpty ? "/" : url.path
+            if let q = url.query, !q.isEmpty { return "\(p)?\(q)" }
             return p
         }()
-        let hostHeader = currentURL.port != nil ? "\(host):\(portValue)" : host
+        let hostHeader = url.port != nil ? "\(host):\(portValue)" : host
         var headerLines = [
             "GET \(pathWithQuery) HTTP/1.1",
             "Host: \(hostHeader)",
@@ -760,8 +810,45 @@ public actor DualBoostJob {
 
         var headerBuffer = Data()
         var parsedHeader = false
+        var isChunkedTransfer = false
         var writeOffset = rangeStart
         var remainingExpected = max(0, rangeEnd - rangeStart + 1)
+
+        var chunkDecoderBuffer = Data()
+        func emitBodyData(_ raw: Data) async throws {
+            guard !raw.isEmpty, remainingExpected > 0 else { return }
+            if !isChunkedTransfer {
+                let slice = raw.prefix(Int(remainingExpected))
+                try writer.write(slice, at: writeOffset)
+                writeOffset += Int64(slice.count)
+                remainingExpected -= Int64(slice.count)
+                await onBytes(Int64(slice.count))
+                return
+            }
+            chunkDecoderBuffer.append(raw)
+            while remainingExpected > 0 {
+                guard let crlf = chunkDecoderBuffer.range(of: Data("\r\n".utf8)) else { break }
+                let sizeData = chunkDecoderBuffer.subdata(in: 0..<crlf.lowerBound)
+                let sizeHex = String(data: sizeData, encoding: .ascii)?
+                    .components(separatedBy: ";").first?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard let chunkLen = Int(sizeHex, radix: 16) else { break }
+                if chunkLen == 0 {
+                    chunkDecoderBuffer.removeAll()
+                    break
+                }
+                let dataStart = crlf.upperBound
+                let neededEnd = dataStart + chunkLen + 2
+                guard chunkDecoderBuffer.count >= neededEnd else { break }
+                let payload = chunkDecoderBuffer.subdata(in: dataStart..<(dataStart + chunkLen))
+                chunkDecoderBuffer.removeSubrange(0..<neededEnd)
+                let slice = payload.prefix(Int(remainingExpected))
+                try writer.write(slice, at: writeOffset)
+                writeOffset += Int64(slice.count)
+                remainingExpected -= Int64(slice.count)
+                await onBytes(Int64(slice.count))
+            }
+        }
 
         while remainingExpected > 0 && !isCancelled {
             let (chunkData, isEOF) = try await receiveChunk(on: connection)
@@ -770,27 +857,35 @@ public actor DualBoostJob {
                     headerBuffer.append(chunkData)
                     if let sep = headerBuffer.range(of: Data("\r\n\r\n".utf8)) {
                         let headerData = headerBuffer.subdata(in: 0..<sep.lowerBound)
-                        let statusLine = String(data: headerData, encoding: .utf8)?.components(separatedBy: "\r\n").first ?? ""
-                        if !statusLine.contains("206") {
+                        let headerText = String(data: headerData, encoding: .utf8) ?? String(data: headerData, encoding: .ascii) ?? ""
+                        let lines = headerText.components(separatedBy: "\r\n")
+                        let statusLine = lines.first ?? ""
+                        let statusCode = Int(statusLine.split(separator: " ").dropFirst().first ?? "") ?? 0
+
+                        if [301, 302, 303, 307, 308].contains(statusCode) {
+                            if let locLine = lines.first(where: { $0.lowercased().hasPrefix("location:") }) {
+                                let locVal = locLine.dropFirst("location:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+                                if let nextURL = URL(string: locVal, relativeTo: url)?.absoluteURL {
+                                    return nextURL
+                                }
+                            }
                             throw BoostError.cellularRedirectOrUnsupported
+                        }
+
+                        if statusCode != 206 && !(statusCode == 200 && rangeStart == 0) {
+                            throw BoostError.cellularRedirectOrUnsupported
+                        }
+
+                        isChunkedTransfer = lines.contains {
+                            $0.lowercased().hasPrefix("transfer-encoding:") && $0.lowercased().contains("chunked")
                         }
                         parsedHeader = true
                         let bodyRemainder = headerBuffer.subdata(in: sep.upperBound..<headerBuffer.count)
                         headerBuffer.removeAll()
-                        if !bodyRemainder.isEmpty {
-                            let slice = bodyRemainder.prefix(Int(remainingExpected))
-                            try writer.write(slice, at: writeOffset)
-                            writeOffset += Int64(slice.count)
-                            remainingExpected -= Int64(slice.count)
-                            await onBytes(Int64(slice.count))
-                        }
+                        try await emitBodyData(bodyRemainder)
                     }
                 } else {
-                    let slice = chunkData.prefix(Int(remainingExpected))
-                    try writer.write(slice, at: writeOffset)
-                    writeOffset += Int64(slice.count)
-                    remainingExpected -= Int64(slice.count)
-                    await onBytes(Int64(slice.count))
+                    try await emitBodyData(chunkData)
                 }
             }
             if isEOF { break }
@@ -798,6 +893,7 @@ public actor DualBoostJob {
 
         if isCancelled { throw BoostError.cancelled }
         if remainingExpected > 0 { throw BoostError.cellularRedirectOrUnsupported }
+        return nil
     }
 
     private func receiveChunk(on connection: NWConnection) async throws -> (Data?, Bool) {

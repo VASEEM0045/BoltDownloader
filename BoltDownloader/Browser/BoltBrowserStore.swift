@@ -105,6 +105,7 @@ public final class BoltBrowserStore: ObservableObject {
     @Published public var autoOpenVideoInCustomPlayer: Bool = true
     @Published public var activePlayerSource: PlayableMediaSource?
     @Published public var focusAddressBarTrigger: Int = 0
+    @Published public var isToolbarCollapsed: Bool = false
 
     public var webViews: [UUID: WKWebView] = [:]
     private let legacyTabsURL: URL
@@ -147,8 +148,8 @@ public final class BoltBrowserStore: ObservableObject {
     }
 
     public var isShowingHomePage: Bool {
-        let raw = activeTab?.urlString ?? ""
-        return raw.isEmpty || raw == Self.homeURLString || raw == "about:blank"
+        let raw = activeTab?.urlString ?? Self.homeURLString
+        return raw == Self.homeURLString
     }
 
     public var activeTab: BrowserTab? {
@@ -175,6 +176,7 @@ public final class BoltBrowserStore: ObservableObject {
         tabs.append(tab)
         activeTabID = tab.id
         addressText = Self.displayAddress(for: urlString)
+        isToolbarCollapsed = false
         saveState()
     }
 
@@ -197,6 +199,7 @@ public final class BoltBrowserStore: ObservableObject {
 
     public func selectTab(id: UUID) {
         activeTabID = id
+        isToolbarCollapsed = false
         if let tab = tabs.first(where: { $0.id == id }) {
             addressText = Self.displayAddress(for: tab.urlString)
         }
@@ -211,6 +214,7 @@ public final class BoltBrowserStore: ObservableObject {
     public func navigate(to input: String) {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        isToolbarCollapsed = false
 
         if trimmed == Self.homeURLString || trimmed == "about:blank" {
             if let idx = tabs.firstIndex(where: { $0.id == activeTabID }) {
@@ -254,10 +258,12 @@ public final class BoltBrowserStore: ObservableObject {
     }
 
     public func updateTabState(id: UUID, title: String?, url: String?, wv: WKWebView, recordHistory: Bool = false) {
+        let currentSavedURL = tabs.first(where: { $0.id == id })?.urlString ?? Self.homeURLString
         let resolvedURL: String? = {
             guard let url, !url.isEmpty else { return nil }
-            if url == "about:blank" && tabs.first(where: { $0.id == id })?.urlString == Self.homeURLString {
-                return Self.homeURLString
+            if url == "about:blank" {
+                // Never overwrite an active website URL with about:blank (prevents bouncing back to Homepage on download/popup cancellation)
+                return currentSavedURL == Self.homeURLString ? Self.homeURLString : nil
             }
             return url
         }()
