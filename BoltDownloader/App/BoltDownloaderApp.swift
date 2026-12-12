@@ -8,6 +8,10 @@ struct BoltDownloaderApp: App {
     @StateObject private var settings = AppSettings.shared
     @StateObject private var interfaceMonitor = InterfaceAvailabilityMonitor.shared
 
+    init() {
+        BackgroundKeepAliveManager.shared.registerBackgroundTasks()
+    }
+
     var body: some Scene {
         WindowGroup {
             RootTabView()
@@ -20,12 +24,16 @@ struct BoltDownloaderApp: App {
                 .onOpenURL { url in
                     coordinator.handleIncomingURL(url)
                 }
+                .onAppear {
+                    NotificationManager.shared.requestPermissionIfNeeded()
+                }
                 .onChange(of: scenePhase) { _, newPhase in
                     switch newPhase {
                     case .active:
                         coordinator.consumeSharedHandoffs()
                         BackgroundKeepAliveManager.shared.updateDemand()
                     case .inactive, .background:
+                        NotificationManager.shared.requestPermissionIfNeeded()
                         coordinator.flushActiveCheckpointsOnResign()
                     @unknown default:
                         break

@@ -38,6 +38,22 @@ public final class DownloadCoordinator: ObservableObject {
 
         restoreTorrents()
         consumeSharedHandoffs()
+        scheduleQueuedHTTPDownloads()
+    }
+
+    public func scheduleBackgroundWorkResume() {
+        var changed = false
+        for idx in items.indices where items[idx].kind == .hlsVideo && items[idx].state == .paused {
+            let metaURL = StoragePaths.stagingDirectory
+                .appendingPathComponent("hls_\(items[idx].id.uuidString)", isDirectory: true)
+                .appendingPathComponent("hls_meta.json")
+            if FileManager.default.fileExists(atPath: metaURL.path) {
+                items[idx].state = .queued
+                changed = true
+            }
+        }
+        if changed { savePersistedItems() }
+        scheduleQueuedHTTPDownloads()
     }
 
     // MARK: - Persistence
@@ -50,12 +66,16 @@ public final class DownloadCoordinator: ObservableObject {
         self.items = decoded.map { item in
             var copy = item
             if (copy.kind == .httpBoost || copy.kind == .hlsVideo) && (copy.state == .downloading || copy.state == .verifying) {
-                // Close any prior elapsed run window cleanly and mark paused ready for auto/manual resume
+                // Close any prior elapsed run window cleanly
                 if let started = copy.activeRunStartedAt {
                     copy.accumulatedElapsedSeconds += max(0, copy.updatedAt.timeIntervalSince(started))
                     copy.activeRunStartedAt = nil
                 }
-                copy.state = .paused
+                let hlsMeta = StoragePaths.stagingDirectory
+                    .appendingPathComponent("hls_\(copy.id.uuidString)", isDirectory: true)
+                    .appendingPathComponent("hls_meta.json")
+                // Auto-resume interrupted HLS conversion on relaunch if segments already finished downloading
+                copy.state = (copy.kind == .hlsVideo && FileManager.default.fileExists(atPath: hlsMeta.path)) ? .queued : .paused
                 copy.wifiBytesPerSec = 0
                 copy.cellularBytesPerSec = 0
                 copy.activeWifiConnections = 0
@@ -479,6 +499,15 @@ public final class DownloadCoordinator: ObservableObject {
                         self.items[idx].wifiBytesPerSec = snap.bytesPerSec
                         self.items[idx].hlsStatusText = snap.statusText
                         self.items[idx].updatedAt = Date()
+                        let pct: Double? = snap.estimatedTotalBytes > 0
+                            ? Double(snap.totalBytesDownloaded) / Double(snap.estimatedTotalBytes)
+                            : nil
+                        NotificationManager.shared.updateBackgroundProgress(
+                            id: itemID,
+                            title: self.items[idx].title,
+                            status: snap.statusText,
+                            progress: pct
+                        )
                     }
                 }
                 await MainActor.run {
@@ -606,6 +635,12 @@ public final class DownloadCoordinator: ObservableObject {
             items[idx].state = .completed
             items[idx].updatedAt = Date()
             savePersistedItems()
+            NotificationManager.shared.notifyFinished(
+                id: id,
+                title: finalTitle,
+                success: true,
+                detail: "Saved to Vault: \(finalTitle)"
+            )
             scheduleQueuedHTTPDownloads()
         } catch {
             markFailed(id: id, message: error.localizedDescription)
@@ -632,6 +667,7 @@ public final class DownloadCoordinator: ObservableObject {
             items[idx].updatedAt = Date()
             savePersistedItems()
         }
+        NotificationManager.shared.clearNotification(id: id)
         scheduleQueuedHTTPDownloads()
     }
 
@@ -648,6 +684,12 @@ public final class DownloadCoordinator: ObservableObject {
             items[idx].activeCellularConnections = 0
             items[idx].updatedAt = Date()
             savePersistedItems()
+            NotificationManager.shared.notifyFinished(
+                id: id,
+                title: items[idx].title,
+                success: false,
+                detail: "\(items[idx].title): \(message)"
+            )
         }
         scheduleQueuedHTTPDownloads()
     }

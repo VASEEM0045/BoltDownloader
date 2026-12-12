@@ -1,20 +1,54 @@
 import AVFoundation
+import BackgroundTasks
 import Foundation
 import UIKit
 
-/// Keeps iOS 17 background execution & network sockets alive while downloads/torrents run,
-/// using silent `.mixWithOthers` audio pulses to renew `beginBackgroundTask` without interrupting media.
+/// Keeps iOS 17 background execution & network sockets alive while downloads/HLS-to-MP4 conversions run,
+/// using silent `.mixWithOthers` audio playback, `beginBackgroundTask`, and `BGProcessingTask` registration.
 @MainActor
 public final class BackgroundKeepAliveManager {
     public static let shared = BackgroundKeepAliveManager()
+    public static let bgProcessingIdentifier = "com.vntm.bolt.bgprocessing"
 
     private var player: AVAudioPlayer?
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var renewalTask: Task<Void, Never>?
     private var isActive = false
+    private var isBGTaskRegistered = false
     private var shouldRunProvider: (() -> Bool)?
 
     private init() {}
+
+    public func registerBackgroundTasks() {
+        guard !isBGTaskRegistered else { return }
+        isBGTaskRegistered = true
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.bgProcessingIdentifier, using: nil) { task in
+            guard let processingTask = task as? BGProcessingTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            Task { @MainActor in
+                self.holdImmediateAssertionIfNeeded()
+                DownloadCoordinator.shared.scheduleBackgroundWorkResume()
+                processingTask.expirationHandler = {
+                    Task { @MainActor in
+                        DownloadCoordinator.shared.flushActiveCheckpointsOnResign()
+                    }
+                }
+                // Keep task open briefly to hand off execution
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                processingTask.setTaskCompleted(success: true)
+            }
+        }
+    }
+
+    public func scheduleBGProcessingIfNeeded() {
+        guard shouldRunProvider?() ?? false else { return }
+        let req = BGProcessingTaskRequest(identifier: Self.bgProcessingIdentifier)
+        req.requiresNetworkConnectivity = false
+        req.requiresExternalPower = false
+        try? BGTaskScheduler.shared.submit(req)
+    }
 
     public func configure(shouldKeepAlive: @escaping () -> Bool) {
         self.shouldRunProvider = shouldKeepAlive
@@ -29,14 +63,15 @@ public final class BackgroundKeepAliveManager {
         }
     }
 
-    /// Ensures a background assertion is active immediately during app-switcher swipe / minimize.
+    /// Ensures a background assertion and silent audio keep-alive are active immediately on minimize/app-switch.
     public func holdImmediateAssertionIfNeeded() {
         guard shouldRunProvider?() ?? false else { return }
         if !isActive {
             start()
-        } else if backgroundTask == .invalid {
+        } else if backgroundTask == .invalid || player?.isPlaying != true {
             renewAssertionNow()
         }
+        scheduleBGProcessingIfNeeded()
     }
 
     private func start() {
@@ -88,7 +123,12 @@ public final class BackgroundKeepAliveManager {
     }
 
     private func renewAssertionNow() {
-        pulseSilentAudio()
+        // Only keep silent audio playing continuously while active transfers/conversions are running & app is backgrounded
+        if UIApplication.shared.applicationState != .active {
+            pulseSilentAudio()
+        } else {
+            player?.stop()
+        }
         endCurrentBackgroundTask()
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "com.vntm.bolt.transferKeepAlive") { [weak self] in
             Task { @MainActor [weak self] in
@@ -99,7 +139,6 @@ public final class BackgroundKeepAliveManager {
                 }
             }
         }
-        player?.stop()
     }
 
     private func endCurrentBackgroundTask() {

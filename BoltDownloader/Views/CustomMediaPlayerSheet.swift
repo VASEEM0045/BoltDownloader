@@ -56,7 +56,7 @@ struct CustomMediaPlayerSheet: View {
 
     @State private var player: AVPlayer?
     @State private var isPlaying = true
-    @State private var isMuted = false
+    @State private var isMuted = true
     @State private var playbackRate: Float = 1.0
     @State private var currentTime: Double = 0
     @State private var duration: Double = 0
@@ -67,6 +67,20 @@ struct CustomMediaPlayerSheet: View {
     @State private var isFullscreen = false
     @State private var fillAspect = false
     @State private var showFullscreenHUD = true
+
+    // Gesture States: Double-tap +10/-10s, Horizontal Finger Seek, Landscape Left-Side Brightness Swipe
+    @State private var activeGestureAxis: PlayerGestureAxis?
+    @State private var gestureStartTime: Double = 0
+    @State private var gestureSeekTarget: Double?
+    @State private var gestureStartBrightness: CGFloat = 0.5
+    @State private var activeBrightnessLevel: CGFloat?
+    @State private var doubleTapFeedback: String?
+    @State private var doubleTapResetTask: Task<Void, Never>?
+
+    private enum PlayerGestureAxis {
+        case horizontalSeek
+        case leftBrightness
+    }
 
     private var activeDownloadItem: DownloadItem? {
         if let id = queuedDownloadID {
@@ -107,6 +121,8 @@ struct CustomMediaPlayerSheet: View {
                                     .padding(.horizontal, 24)
                             }
                         }
+
+                        stageGestureLayer(tokens: tokens, togglesFullscreenHUD: false)
 
                         // Floating Download Icon directly inside the Player Stage
                         VStack {
@@ -346,14 +362,8 @@ struct CustomMediaPlayerSheet: View {
                 }
             }
 
-            Color.clear
-                .contentShape(Rectangle())
+            stageGestureLayer(tokens: tokens, togglesFullscreenHUD: true)
                 .ignoresSafeArea()
-                .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showFullscreenHUD.toggle()
-                    }
-                }
 
             if showFullscreenHUD {
                 VStack(spacing: 0) {
@@ -550,6 +560,7 @@ struct CustomMediaPlayerSheet: View {
         }
         let item = AVPlayerItem(asset: asset)
         let avPlayer = AVPlayer(playerItem: item)
+        avPlayer.isMuted = isMuted
         self.player = avPlayer
         avPlayer.play()
         isPlaying = true
@@ -587,9 +598,163 @@ struct CustomMediaPlayerSheet: View {
     }
 
     private func seekBy(_ delta: Double) {
-        let target = max(0, currentTime + delta)
+        let ceiling = duration > 0 ? duration : Double.greatestFiniteMagnitude
+        let target = min(ceiling, max(0, currentTime + delta))
         currentTime = target
         player?.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+    }
+
+    private func flashDoubleTapFeedback(_ label: String) {
+        doubleTapResetTask?.cancel()
+        withAnimation(.easeOut(duration: 0.12)) {
+            doubleTapFeedback = label
+        }
+        doubleTapResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            withAnimation(.easeIn(duration: 0.2)) {
+                doubleTapFeedback = nil
+            }
+        }
+    }
+
+    private func activeWindowScreen() -> UIScreen? {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })?.screen
+            ?? UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen }.first
+    }
+
+    @ViewBuilder
+    private func stageGestureLayer(tokens: BoltThemeTokens, togglesFullscreenHUD: Bool) -> some View {
+        GeometryReader { geo in
+            ZStack {
+                HStack(spacing: 0) {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
+                            seekBy(-10)
+                            flashDoubleTapFeedback("-10s")
+                        }
+                        .onTapGesture(count: 1) {
+                            if togglesFullscreenHUD {
+                                withAnimation(.easeInOut(duration: 0.2)) { showFullscreenHUD.toggle() }
+                            } else {
+                                togglePlayPause()
+                            }
+                        }
+
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
+                            seekBy(10)
+                            flashDoubleTapFeedback("+10s")
+                        }
+                        .onTapGesture(count: 1) {
+                            if togglesFullscreenHUD {
+                                withAnimation(.easeInOut(duration: 0.2)) { showFullscreenHUD.toggle() }
+                            } else {
+                                togglePlayPause()
+                            }
+                        }
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 12)
+                        .onChanged { value in
+                            if activeGestureAxis == nil {
+                                let dx = abs(value.translation.width)
+                                let dy = abs(value.translation.height)
+                                let isLandscape = geo.size.width > geo.size.height
+                                let isLeftZone = value.startLocation.x < geo.size.width * 0.45
+                                if dx >= dy {
+                                    activeGestureAxis = .horizontalSeek
+                                    gestureStartTime = currentTime
+                                } else if isLandscape && isLeftZone {
+                                    activeGestureAxis = .leftBrightness
+                                    gestureStartBrightness = activeWindowScreen()?.brightness ?? 0.5
+                                }
+                            }
+
+                            switch activeGestureAxis {
+                            case .horizontalSeek:
+                                let span = max(45.0, min(180.0, duration > 0 ? duration * 0.45 : 90.0))
+                                let delta = Double(value.translation.width / max(200, geo.size.width)) * span
+                                let maxDur = duration > 0 ? duration : (gestureStartTime + 3600)
+                                let candidate = min(maxDur, max(0, gestureStartTime + delta))
+                                gestureSeekTarget = candidate
+                                isSeeking = true
+                                currentTime = candidate
+                            case .leftBrightness:
+                                let deltaB = -value.translation.height / max(140, geo.size.height * 0.72)
+                                let nextB = min(1.0, max(0.0, gestureStartBrightness + deltaB))
+                                activeWindowScreen()?.brightness = nextB
+                                activeBrightnessLevel = nextB
+                            case nil:
+                                break
+                            }
+                        }
+                        .onEnded { _ in
+                            if activeGestureAxis == .horizontalSeek, let target = gestureSeekTarget {
+                                currentTime = target
+                                player?.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+                            }
+                            isSeeking = false
+                            activeGestureAxis = nil
+                            gestureSeekTarget = nil
+                            activeBrightnessLevel = nil
+                        }
+                )
+
+                // HUD Feedback Overlays
+                if let badge = doubleTapFeedback {
+                    HStack(spacing: 6) {
+                        Image(systemName: badge.hasPrefix("-") ? "gobackward.10" : "goforward.10")
+                        Text(badge)
+                            .font(.subheadline.weight(.bold))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.75))
+                    .foregroundStyle(.white)
+                    .clipShape(Capsule())
+                    .allowsHitTesting(false)
+                }
+
+                if let seekTarget = gestureSeekTarget {
+                    let delta = Int(seekTarget - gestureStartTime)
+                    let sign = delta >= 0 ? "+" : "-"
+                    HStack(spacing: 8) {
+                        Image(systemName: delta >= 0 ? "forward.fill" : "backward.fill")
+                            .foregroundStyle(tokens.accent)
+                        Text("\(sign)\(abs(delta))s · \(FileTypeHelper.formatDuration(seekTarget))")
+                            .font(tokens.telemetryFont(size: 13, weight: .bold).monospacedDigit())
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.78))
+                    .foregroundStyle(.white)
+                    .clipShape(Capsule())
+                    .allowsHitTesting(false)
+                }
+
+                if let bright = activeBrightnessLevel {
+                    HStack(spacing: 8) {
+                        Image(systemName: bright < 0.25 ? "sun.min.fill" : "sun.max.fill")
+                            .foregroundStyle(tokens.warning)
+                        ProgressView(value: Double(bright))
+                            .frame(width: 84)
+                            .tint(tokens.warning)
+                        Text("\(Int(bright * 100))%")
+                            .font(tokens.telemetryFont(size: 12, weight: .bold).monospacedDigit())
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.78))
+                    .foregroundStyle(.white)
+                    .clipShape(Capsule())
+                    .allowsHitTesting(false)
+                }
+            }
+        }
     }
 
     private func triggerDirectDownload() {

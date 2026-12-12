@@ -36,6 +36,12 @@
 		<string>fetch</string>
 		<string>processing</string>
 	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.vntm.bolt.bgprocessing</string>
+	</array>
+	<key>NSUserNotificationsUsageDescription</key>
+	<string>Displays background download and HLS-to-MP4 conversion progress in the Notification Center.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>

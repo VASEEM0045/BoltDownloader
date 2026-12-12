@@ -213,15 +213,13 @@ struct TransfersView: View {
                     Button {
                         settings.speedUnit = (settings.speedUnit == .megabytesPerSec) ? .megabitsPerSec : .megabytesPerSec
                     } label: {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(settings.speedUnit.format(bytesPerSec: totalWifiSpeed + totalCellSpeed))
-                                .font(tokens.telemetryFont(size: 24, weight: .bold))
-                                .foregroundStyle(tokens.textPrimary)
-                            Text("tap to switch unit")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(tokens.textSecondary)
-                        }
+                        Text(settings.speedUnit.format(bytesPerSec: totalWifiSpeed + totalCellSpeed))
+                            .font(tokens.telemetryFont(size: 24, weight: .bold).monospacedDigit())
+                            .foregroundStyle(tokens.textPrimary)
+                            .lineLimit(1)
+                            .frame(height: 30, alignment: .leading)
                     }
+                    .buttonStyle(.plain)
                 }
                 Spacer()
                 HStack(spacing: 8) {
@@ -232,13 +230,16 @@ struct TransfersView: View {
 
             HStack(spacing: 12) {
                 Label("Wi-Fi \(settings.speedUnit.format(bytesPerSec: totalWifiSpeed))", systemImage: "wifi")
-                    .font(tokens.telemetryFont(size: 11, weight: .semibold))
+                    .font(tokens.telemetryFont(size: 11, weight: .semibold).monospacedDigit())
                     .foregroundStyle(tokens.wifiAccent)
+                    .lineLimit(1)
                 Spacer()
                 Label("Cell \(settings.speedUnit.format(bytesPerSec: totalCellSpeed))", systemImage: "antenna.radiowaves.left.and.right")
-                    .font(tokens.telemetryFont(size: 11, weight: .semibold))
+                    .font(tokens.telemetryFont(size: 11, weight: .semibold).monospacedDigit())
                     .foregroundStyle(tokens.cellularAccent)
+                    .lineLimit(1)
             }
+            .frame(height: 16)
 
             Divider().overlay(tokens.border)
 
@@ -522,31 +523,37 @@ private struct TransferCardView: View {
 
             HStack {
                 Text("\(ByteCountFormatter.string(fromByteCount: item.receivedBytes, countStyle: .file)) / \(item.totalBytes > 0 ? ByteCountFormatter.string(fromByteCount: item.totalBytes, countStyle: .file) : "Unknown")")
-                    .font(tokens.telemetryFont(size: 11, weight: .medium))
+                    .font(tokens.telemetryFont(size: 11, weight: .medium).monospacedDigit())
                     .foregroundStyle(tokens.textSecondary)
+                    .lineLimit(1)
 
                 Spacer()
 
                 if item.state == .downloading {
                     if item.kind == .httpBoost {
                         Text("W \(settings.speedUnit.format(bytesPerSec: item.wifiBytesPerSec)) · C \(settings.speedUnit.format(bytesPerSec: item.cellularBytesPerSec))")
-                            .font(tokens.telemetryFont(size: 11, weight: .bold))
+                            .font(tokens.telemetryFont(size: 11, weight: .bold).monospacedDigit())
                             .foregroundStyle(tokens.accent)
+                            .lineLimit(1)
                     } else if item.kind == .hlsVideo {
                         Text("\(settings.speedUnit.format(bytesPerSec: item.wifiBytesPerSec)) · \(item.hlsStatusText ?? "HLS")")
-                            .font(tokens.telemetryFont(size: 11, weight: .bold))
+                            .font(tokens.telemetryFont(size: 11, weight: .bold).monospacedDigit())
                             .foregroundStyle(tokens.accent)
+                            .lineLimit(1)
                     } else if let st = item.torrentStats {
                         Text("\(settings.speedUnit.format(bytesPerSec: item.wifiBytesPerSec)) · \(st.peersConnected)p/\(st.seedsConnected)s")
-                            .font(tokens.telemetryFont(size: 11, weight: .bold))
+                            .font(tokens.telemetryFont(size: 11, weight: .bold).monospacedDigit())
                             .foregroundStyle(tokens.cellularAccent)
+                            .lineLimit(1)
                     }
                 } else {
                     Text("\(Int(item.progress * 100))%")
-                        .font(tokens.telemetryFont(size: 11, weight: .bold))
+                        .font(tokens.telemetryFont(size: 11, weight: .bold).monospacedDigit())
                         .foregroundStyle(tokens.textPrimary)
+                        .lineLimit(1)
                 }
             }
+            .frame(height: 16)
 
             // Elapsed Time, ETA & Part Details (Req #5)
             TimelineView(.periodic(from: .now, by: item.state == .downloading ? 1.0 : 60.0)) { context in
@@ -575,8 +582,10 @@ private struct TransferCardView: View {
                     Spacer()
                     Text(partsInfo)
                 }
-                .font(tokens.telemetryFont(size: 10, weight: .medium))
+                .font(tokens.telemetryFont(size: 10, weight: .medium).monospacedDigit())
                 .foregroundStyle(tokens.textSecondary)
+                .lineLimit(1)
+                .frame(height: 14)
             }
 
             if let err = item.errorMessage {

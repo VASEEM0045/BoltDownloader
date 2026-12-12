@@ -187,13 +187,17 @@ public actor HLSDownloadAndMP4Job {
 
         if isCancelled { throw HLSError.cancelled }
 
+        // Save crash-recovery marker so if iOS terminates the process, conversion auto-resumes on launch without re-downloading chunks
+        let metaURL = workDir.appendingPathComponent("hls_meta.json")
+        try? JSONEncoder().encode(["segmentsDownloaded": true]).write(to: metaURL, options: .atomic)
+
         await onProgress(HLSProgressSnapshot(
             totalSegments: totalSegs,
             completedSegments: totalSegs,
             totalBytesDownloaded: downloadedBytes,
             estimatedTotalBytes: downloadedBytes,
             bytesPerSec: 0,
-            statusText: "Converting to MP4..."
+            statusText: "Converting to MP4 (0%)..."
         ))
 
         let baseStem = ((suggestedTitle as NSString).deletingPathExtension).isEmpty ? "video" : (suggestedTitle as NSString).deletingPathExtension
@@ -202,16 +206,32 @@ public actor HLSDownloadAndMP4Job {
         try? FileManager.default.removeItem(at: outputMP4URL)
 
         if let initMapData {
-            // Fragmented MP4 (fMP4) stream -> concatenate init + m4s and passthrough via AVAssetExportSession
+            // Fragmented MP4 (fMP4) stream -> stream-concatenate init + m4s inside autoreleasepool and passthrough via AVAssetExportSession
             let rawFMP4 = workDir.appendingPathComponent("combined_fmp4.mp4")
+            try? FileManager.default.removeItem(at: rawFMP4)
             FileManager.default.createFile(atPath: rawFMP4.path, contents: nil)
             let writer = try FileHandle(forWritingTo: rawFMP4)
             try writer.write(contentsOf: initMapData)
-            for segURL in segmentURLs {
-                if let d = try? Data(contentsOf: segURL) {
+            for (segIdx, segURL) in segmentURLs.enumerated() {
+                if isCancelled {
+                    try? writer.close()
+                    throw HLSError.cancelled
+                }
+                try autoreleasepool {
+                    let d = try Data(contentsOf: segURL, options: .mappedIfSafe)
                     try writer.write(contentsOf: d)
                 }
-                try? FileManager.default.removeItem(at: segURL)
+                if segIdx % 10 == 0 || segIdx == totalSegs - 1 {
+                    let pct = Int((Double(segIdx + 1) / Double(max(1, totalSegs))) * 50.0)
+                    await onProgress(HLSProgressSnapshot(
+                        totalSegments: totalSegs,
+                        completedSegments: totalSegs,
+                        totalBytesDownloaded: downloadedBytes,
+                        estimatedTotalBytes: downloadedBytes,
+                        bytesPerSec: 0,
+                        statusText: "Converting to MP4 (\(pct)%)..."
+                    ))
+                }
             }
             try writer.close()
 
@@ -228,30 +248,53 @@ public actor HLSDownloadAndMP4Job {
             return (outputMP4URL, mp4Name, finalSize)
         }
 
-        // MPEG-TS (.ts) -> Native MP4 Remuxer (zero re-encoding, hardware-fast)
-        shouldCleanupWorkDir = true
+        // MPEG-TS (.ts) -> Low-Memory Streaming MP4 Remuxer (zero re-encoding, ~8 MB peak RAM)
         do {
-            try await MPEGTSRemuxer.remuxSegmentsToMP4(segmentURLs: segmentURLs, outputMP4URL: outputMP4URL)
-            for segURL in segmentURLs {
-                try? FileManager.default.removeItem(at: segURL)
-            }
+            try await MPEGTSRemuxer.remuxSegmentsToMP4(
+                segmentURLs: segmentURLs,
+                outputMP4URL: outputMP4URL,
+                isCancelled: { [weak self] in
+                    guard let self else { return true }
+                    return await self.isCancelled
+                },
+                onConversionProgress: { pct in
+                    await onProgress(HLSProgressSnapshot(
+                        totalSegments: totalSegs,
+                        completedSegments: totalSegs,
+                        totalBytesDownloaded: downloadedBytes,
+                        estimatedTotalBytes: downloadedBytes,
+                        bytesPerSec: 0,
+                        statusText: "Converting to MP4 (\(Int(pct * 100))%)..."
+                    ))
+                }
+            )
+            shouldCleanupWorkDir = true
             try? FileManager.default.removeItem(at: workDir)
             let finalSize = ((try? FileManager.default.attributesOfItem(atPath: outputMP4URL.path)[.size] as? NSNumber)?.int64Value) ?? downloadedBytes
             return (outputMP4URL, mp4Name, finalSize)
+        } catch HLSError.cancelled {
+            throw HLSError.cancelled
         } catch {
-            // Fallback: concatenate raw TS if codec isn't H264/HEVC/AAC so download is never wasted
+            // Streaming Fallback: concatenate raw TS one segment at a time inside autoreleasepool so download is never wasted
             let tsName = StoragePaths.sanitizedFilename("\(baseStem).ts", fallback: "video.ts")
             let outputTSURL = StoragePaths.stagingDirectory.appendingPathComponent("\(id.uuidString).ts")
             try? FileManager.default.removeItem(at: outputMP4URL)
+            try? FileManager.default.removeItem(at: outputTSURL)
             FileManager.default.createFile(atPath: outputTSURL.path, contents: nil)
             let writer = try FileHandle(forWritingTo: outputTSURL)
             for segURL in segmentURLs {
-                if let d = try? Data(contentsOf: segURL) {
-                    try writer.write(contentsOf: d)
+                if isCancelled {
+                    try? writer.close()
+                    throw HLSError.cancelled
                 }
-                try? FileManager.default.removeItem(at: segURL)
+                autoreleasepool {
+                    if let d = try? Data(contentsOf: segURL, options: .mappedIfSafe) {
+                        try? writer.write(contentsOf: d)
+                    }
+                }
             }
             try writer.close()
+            shouldCleanupWorkDir = true
             try? FileManager.default.removeItem(at: workDir)
             let finalSize = ((try? FileManager.default.attributesOfItem(atPath: outputTSURL.path)[.size] as? NSNumber)?.int64Value) ?? downloadedBytes
             return (outputTSURL, tsName, finalSize)
@@ -450,7 +493,7 @@ public actor HLSDownloadAndMP4Job {
         }
         exporter.outputURL = destination
         exporter.outputFileType = .mp4
-        exporter.shouldOptimizeForNetworkUse = true
+        exporter.shouldOptimizeForNetworkUse = false
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             exporter.exportAsynchronously {
                 cont.resume()
@@ -460,97 +503,201 @@ public actor HLSDownloadAndMP4Job {
     }
 }
 
-// MARK: - Native Swift MPEG-TS -> MP4 Remuxer (H.264 / HEVC + AAC)
+// MARK: - Streaming Low-Memory Swift MPEG-TS -> MP4 Remuxer (H.264 / HEVC + AAC)
 
 private enum MPEGTSRemuxer {
-    static func remuxSegmentsToMP4(segmentURLs: [URL], outputMP4URL: URL) async throws {
-        try await Task.detached(priority: .userInitiated) {
-            let parser = TSParser()
-            for segURL in segmentURLs {
-                let data = try Data(contentsOf: segURL)
-                parser.feed(data)
+    static func remuxSegmentsToMP4(
+        segmentURLs: [URL],
+        outputMP4URL: URL,
+        isCancelled: @escaping @Sendable () async -> Bool,
+        onConversionProgress: @escaping @Sendable (Double) async -> Void
+    ) async throws {
+        // Pass 1: Scan only the first few segments inside autoreleasepool to discover PAT/PMT, SPS/PPS/VPS & AAC config
+        let headerParser = TSParser(headersOnly: true)
+        for segURL in segmentURLs.prefix(6) {
+            if await isCancelled() { throw HLSError.cancelled }
+            try autoreleasepool {
+                let data = try Data(contentsOf: segURL, options: .mappedIfSafe)
+                headerParser.feed(data)
             }
-            parser.flush()
+            if headerParser.spsData != nil && headerParser.ppsData != nil && (headerParser.audioPID == nil || headerParser.foundAACConfig) {
+                break
+            }
+        }
+        headerParser.flush()
 
-            guard !parser.videoSamples.isEmpty || !parser.audioSamples.isEmpty else {
-                throw HLSError.conversionFailed("No H.264/HEVC video or AAC audio frames found")
+        let vFmt = headerParser.buildVideoFormatDescription()
+        let aFmt = headerParser.buildAudioFormatDescription()
+        guard vFmt != nil || aFmt != nil else {
+            throw HLSError.conversionFailed("No H.264/HEVC video or AAC audio tracks found")
+        }
+
+        try? FileManager.default.removeItem(at: outputMP4URL)
+        let writer = try AVAssetWriter(outputURL: outputMP4URL, fileType: .mp4)
+        // False avoids re-copying the entire movie into memory/temp for fast-start moov move at finishWriting
+        writer.shouldOptimizeForNetworkUse = false
+
+        var videoInput: AVAssetWriterInput?
+        if let vFmt {
+            let input = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: vFmt)
+            input.expectsMediaDataInRealTime = false
+            if writer.canAdd(input) {
+                writer.add(input)
+                videoInput = input
+            }
+        }
+
+        var audioInput: AVAssetWriterInput?
+        if let aFmt {
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: aFmt)
+            input.expectsMediaDataInRealTime = false
+            if writer.canAdd(input) {
+                writer.add(input)
+                audioInput = input
+            }
+        }
+
+        guard videoInput != nil || audioInput != nil else {
+            throw HLSError.conversionFailed("Could not configure MP4 tracks")
+        }
+
+        guard writer.startWriting() else {
+            throw HLSError.conversionFailed(writer.error?.localizedDescription ?? "startWriting failed")
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        // Pass 2: Stream one TS segment at a time inside autoreleasepool (interleaved video + audio -> ~8 MB peak RAM)
+        let streamParser = TSParser(headersOnly: false)
+        streamParser.pmtPID = headerParser.pmtPID
+        streamParser.videoPID = headerParser.videoPID
+        streamParser.videoStreamType = headerParser.videoStreamType
+        streamParser.audioPID = headerParser.audioPID
+        streamParser.spsData = headerParser.spsData
+        streamParser.ppsData = headerParser.ppsData
+        streamParser.vpsData = headerParser.vpsData
+        streamParser.aacSampleRate = headerParser.aacSampleRate
+        streamParser.aacChannels = headerParser.aacChannels
+
+        var startOrigin: Int64?
+        var lastVideoDTS: Int64 = -1
+        var lastAudioPTS: Int64 = -1
+        var didAppendAnySample = false
+
+        let totalCount = segmentURLs.count
+        for (segIndex, segURL) in segmentURLs.enumerated() {
+            if await isCancelled() {
+                writer.cancelWriting()
+                try? FileManager.default.removeItem(at: outputMP4URL)
+                throw HLSError.cancelled
             }
 
-            let writer = try AVAssetWriter(outputURL: outputMP4URL, fileType: .mp4)
-            writer.shouldOptimizeForNetworkUse = true
-
-            var videoInput: AVAssetWriterInput?
-            var videoFormat: CMVideoFormatDescription?
-            if let vFmt = parser.buildVideoFormatDescription() {
-                let input = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: vFmt)
-                input.expectsMediaDataInRealTime = false
-                if writer.canAdd(input) {
-                    writer.add(input)
-                    videoInput = input
-                    videoFormat = vFmt
+            try autoreleasepool {
+                let data = try Data(contentsOf: segURL, options: .mappedIfSafe)
+                streamParser.feed(data)
+                if segIndex == totalCount - 1 {
+                    streamParser.flush()
                 }
-            }
 
-            var audioInput: AVAssetWriterInput?
-            var audioFormat: CMAudioFormatDescription?
-            if let aFmt = parser.buildAudioFormatDescription() {
-                let input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: aFmt)
-                input.expectsMediaDataInRealTime = false
-                if writer.canAdd(input) {
-                    writer.add(input)
-                    audioInput = input
-                    audioFormat = aFmt
-                }
-            }
-
-            guard videoInput != nil || audioInput != nil else {
-                throw HLSError.conversionFailed("Could not configure MP4 tracks")
-            }
-
-            guard writer.startWriting() else {
-                throw HLSError.conversionFailed(writer.error?.localizedDescription ?? "startWriting failed")
-            }
-
-            let basePTS = min(
-                parser.videoSamples.first?.pts ?? Int64.max,
-                parser.audioSamples.first?.pts ?? Int64.max
-            )
-            let startOrigin = (basePTS == Int64.max) ? 0 : basePTS
-            writer.startSession(atSourceTime: .zero)
-
-            if let vIn = videoInput, let vFmt = videoFormat {
-                for sample in parser.videoSamples {
-                    while !vIn.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.002) }
-                    let pts = CMTime(value: max(0, sample.pts - startOrigin), timescale: 90_000)
-                    let dts = CMTime(value: max(0, sample.dts - startOrigin), timescale: 90_000)
-                    if let sbuf = makeSampleBuffer(data: sample.avccData, format: vFmt, pts: pts, dts: dts, duration: CMTime(value: 3000, timescale: 90_000), isSync: sample.isKeyframe) {
-                        vIn.append(sbuf)
+                if startOrigin == nil {
+                    let firstV = streamParser.videoSamples.first?.dts ?? Int64.max
+                    let firstA = streamParser.audioSamples.first?.pts ?? Int64.max
+                    let minTS = min(firstV, firstA)
+                    if minTS != Int64.max {
+                        startOrigin = minTS
                     }
                 }
-                vIn.markAsFinished()
-            }
+                let origin = startOrigin ?? 0
+                let sampleRate = max(8000, streamParser.aacSampleRate)
+                let audioDur = CMTime(value: 1024, timescale: CMTimeScale(sampleRate))
+                let videoDur = CMTime(value: 3000, timescale: 90_000)
 
-            if let aIn = audioInput, let aFmt = audioFormat {
-                let sampleRate = Double(parser.aacSampleRate)
-                let frameDur = CMTime(value: 1024, timescale: CMTimeScale(sampleRate))
-                for sample in parser.audioSamples {
-                    while !aIn.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.002) }
-                    let pts = CMTime(value: max(0, sample.pts - startOrigin), timescale: 90_000)
-                    if let sbuf = makeSampleBuffer(data: sample.payload, format: aFmt, pts: pts, dts: pts, duration: frameDur, isSync: true) {
-                        aIn.append(sbuf)
+                var vIdx = 0
+                var aIdx = 0
+                let vCount = streamParser.videoSamples.count
+                let aCount = streamParser.audioSamples.count
+
+                while vIdx < vCount || aIdx < aCount {
+                    if writer.status == .failed {
+                        throw HLSError.conversionFailed(writer.error?.localizedDescription ?? "Writer failed")
+                    }
+
+                    let takeVideo: Bool = {
+                        if vIdx < vCount && aIdx < aCount {
+                            return streamParser.videoSamples[vIdx].dts <= streamParser.audioSamples[aIdx].pts
+                        }
+                        return vIdx < vCount
+                    }()
+
+                    if takeVideo {
+                        let sample = streamParser.videoSamples[vIdx]
+                        vIdx += 1
+                        guard let vIn = videoInput, let vFmt else { continue }
+                        while !vIn.isReadyForMoreMediaData && writer.status == .writing {
+                            Thread.sleep(forTimeInterval: 0.002)
+                        }
+                        guard writer.status == .writing else { continue }
+
+                        var relDTS = max(0, sample.dts - origin)
+                        if relDTS <= lastVideoDTS { relDTS = lastVideoDTS + 1 }
+                        let relPTS = max(relDTS, sample.pts - origin)
+                        lastVideoDTS = relDTS
+
+                        let pts = CMTime(value: relPTS, timescale: 90_000)
+                        let dts = CMTime(value: relDTS, timescale: 90_000)
+                        if let sbuf = makeSampleBuffer(data: sample.avccData, format: vFmt, pts: pts, dts: dts, duration: videoDur, isSync: sample.isKeyframe) {
+                            vIn.append(sbuf)
+                            didAppendAnySample = true
+                        }
+                    } else {
+                        let sample = streamParser.audioSamples[aIdx]
+                        aIdx += 1
+                        guard let aIn = audioInput, let aFmt else { continue }
+                        while !aIn.isReadyForMoreMediaData && writer.status == .writing {
+                            Thread.sleep(forTimeInterval: 0.002)
+                        }
+                        guard writer.status == .writing else { continue }
+
+                        var relPTS = max(0, sample.pts - origin)
+                        if relPTS <= lastAudioPTS { relPTS = lastAudioPTS + 1 }
+                        lastAudioPTS = relPTS
+
+                        let pts = CMTime(value: relPTS, timescale: 90_000)
+                        if let sbuf = makeSampleBuffer(data: sample.payload, format: aFmt, pts: pts, dts: pts, duration: audioDur, isSync: true) {
+                            aIn.append(sbuf)
+                            didAppendAnySample = true
+                        }
                     }
                 }
-                aIn.markAsFinished()
+
+                // Release all samples of this segment immediately before reading the next segment
+                streamParser.videoSamples.removeAll(keepingCapacity: false)
+                streamParser.audioSamples.removeAll(keepingCapacity: false)
             }
 
-            let sem = DispatchSemaphore(value: 0)
-            writer.finishWriting { sem.signal() }
-            sem.wait()
-
-            if writer.status != .completed {
-                throw HLSError.conversionFailed(writer.error?.localizedDescription ?? "finishWriting failed")
+            if segIndex % 3 == 0 || segIndex == totalCount - 1 {
+                await onConversionProgress(Double(segIndex + 1) / Double(max(1, totalCount)))
             }
-        }.value
+        }
+
+        guard didAppendAnySample else {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: outputMP4URL)
+            throw HLSError.conversionFailed("No decodable samples written")
+        }
+
+        videoInput?.markAsFinished()
+        audioInput?.markAsFinished()
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            writer.finishWriting {
+                cont.resume()
+            }
+        }
+
+        if writer.status != .completed {
+            try? FileManager.default.removeItem(at: outputMP4URL)
+            throw HLSError.conversionFailed(writer.error?.localizedDescription ?? "finishWriting failed")
+        }
     }
 
     private static func makeSampleBuffer(
@@ -622,11 +769,12 @@ private enum MPEGTSRemuxer {
     }
 
     private final class TSParser {
+        let headersOnly: Bool
         private var remainder = Data()
-        private var pmtPID: UInt16?
-        private var videoPID: UInt16?
-        private var videoStreamType: UInt8 = 0
-        private var audioPID: UInt16?
+        var pmtPID: UInt16?
+        var videoPID: UInt16?
+        var videoStreamType: UInt8 = 0
+        var audioPID: UInt16?
 
         private var videoPESBuffer = Data()
         private var audioPESBuffer = Data()
@@ -636,23 +784,29 @@ private enum MPEGTSRemuxer {
         var vpsData: Data?
         var aacSampleRate: Int = 44100
         var aacChannels: Int = 2
+        var foundAACConfig = false
 
         var videoSamples: [VideoSample] = []
         var audioSamples: [AudioSample] = []
+
+        init(headersOnly: Bool = false) {
+            self.headersOnly = headersOnly
+        }
 
         func feed(_ chunk: Data) {
             var buf = remainder
             buf.append(chunk)
             var offset = 0
-            while offset + 188 <= buf.count {
+            let count = buf.count
+            while offset + 188 <= count {
                 if buf[offset] != 0x47 {
                     offset += 1
                     continue
                 }
-                parsePacket(buf.subdata(in: offset..<(offset + 188)))
+                parsePacket(buf, at: offset)
                 offset += 188
             }
-            remainder = offset < buf.count ? buf.subdata(in: offset..<buf.count) : Data()
+            remainder = offset < count ? buf.subdata(in: offset..<count) : Data()
         }
 
         func flush() {
@@ -660,18 +814,19 @@ private enum MPEGTSRemuxer {
             if !audioPESBuffer.isEmpty { processAudioPES(audioPESBuffer); audioPESBuffer.removeAll() }
         }
 
-        private func parsePacket(_ pkt: Data) {
-            let pusi = (pkt[1] & 0x40) != 0
-            let pid = (UInt16(pkt[1] & 0x1F) << 8) | UInt16(pkt[2])
-            let afc = (pkt[3] >> 4) & 0x03
+        private func parsePacket(_ pkt: Data, at base: Int) {
+            guard base + 188 <= pkt.count else { return }
+            let pusi = (pkt[base + 1] & 0x40) != 0
+            let pid = (UInt16(pkt[base + 1] & 0x1F) << 8) | UInt16(pkt[base + 2])
+            let afc = (pkt[base + 3] >> 4) & 0x03
             var payloadStart = 4
             if afc == 2 { return }
             if afc == 3 {
-                let adaptLen = Int(pkt[4])
+                let adaptLen = Int(pkt[base + 4])
                 payloadStart = 5 + adaptLen
             }
-            guard payloadStart < 188 else { return }
-            let payload = pkt.subdata(in: payloadStart..<188)
+            guard payloadStart >= 4 && payloadStart < 188 else { return }
+            let payload = pkt.subdata(in: (base + payloadStart)..<(base + 188))
 
             if pid == 0x0000 {
                 parsePAT(payload, pusi: pusi)
@@ -682,20 +837,26 @@ private enum MPEGTSRemuxer {
                     processVideoPES(videoPESBuffer)
                     videoPESBuffer.removeAll(keepingCapacity: true)
                 }
-                videoPESBuffer.append(payload)
+                if videoPESBuffer.count < 4_194_304 {
+                    videoPESBuffer.append(payload)
+                }
             } else if pid == audioPID {
                 if pusi && !audioPESBuffer.isEmpty {
                     processAudioPES(audioPESBuffer)
                     audioPESBuffer.removeAll(keepingCapacity: true)
                 }
-                audioPESBuffer.append(payload)
+                if audioPESBuffer.count < 1_048_576 {
+                    audioPESBuffer.append(payload)
+                }
             }
         }
 
         private func parsePAT(_ payload: Data, pusi: Bool) {
+            guard !payload.isEmpty else { return }
             var idx = pusi ? (1 + Int(payload[0])) : 0
-            guard idx + 8 < payload.count else { return }
+            guard idx >= 0, idx + 8 < payload.count else { return }
             let sectionLen = (Int(payload[idx + 1] & 0x0F) << 8) | Int(payload[idx + 2])
+            guard sectionLen >= 9 else { return }
             idx += 8
             let end = min(payload.count, idx + sectionLen - 9)
             while idx + 4 <= end {
@@ -710,12 +871,15 @@ private enum MPEGTSRemuxer {
         }
 
         private func parsePMT(_ payload: Data, pusi: Bool) {
+            guard !payload.isEmpty else { return }
             var idx = pusi ? (1 + Int(payload[0])) : 0
-            guard idx + 12 <= payload.count else { return }
+            guard idx >= 0, idx + 12 <= payload.count else { return }
             let sectionLen = (Int(payload[idx + 1] & 0x0F) << 8) | Int(payload[idx + 2])
             let progInfoLen = (Int(payload[idx + 10] & 0x0F) << 8) | Int(payload[idx + 11])
+            guard sectionLen >= 13 else { return }
             let sectionEnd = min(payload.count, idx + 3 + sectionLen - 4)
             idx += 12 + progInfoLen
+            guard idx <= sectionEnd else { return }
             while idx + 5 <= sectionEnd {
                 let streamType = payload[idx]
                 let elemPID = (UInt16(payload[idx + 1] & 0x1F) << 8) | UInt16(payload[idx + 2])
@@ -786,7 +950,7 @@ private enum MPEGTSRemuxer {
                 avcc.append(Data(bytes: &lenBE, count: 4))
                 avcc.append(nalu)
             }
-            if !avcc.isEmpty {
+            if !headersOnly && !avcc.isEmpty {
                 videoSamples.append(VideoSample(avccData: avcc, pts: hdr.pts, dts: hdr.dts, isKeyframe: isKey))
             }
         }
@@ -812,10 +976,13 @@ private enum MPEGTSRemuxer {
                 guard frameLen > adtsHdrLen, offset + frameLen <= es.count else { break }
                 if srIdx < srTable.count { aacSampleRate = srTable[srIdx] }
                 if chanCfg > 0 { aacChannels = chanCfg }
+                foundAACConfig = true
 
-                let rawAAC = es.subdata(in: (offset + adtsHdrLen)..<(offset + frameLen))
-                let framePTS = hdr.pts + Int64(Double(frameIndex) * (1024.0 * 90_000.0 / Double(aacSampleRate)))
-                audioSamples.append(AudioSample(payload: rawAAC, pts: framePTS))
+                if !headersOnly {
+                    let rawAAC = es.subdata(in: (offset + adtsHdrLen)..<(offset + frameLen))
+                    let framePTS = hdr.pts + Int64(Double(frameIndex) * (1024.0 * 90_000.0 / Double(max(8000, aacSampleRate))))
+                    audioSamples.append(AudioSample(payload: rawAAC, pts: framePTS))
+                }
                 offset += frameLen
                 frameIndex += 1
             }
@@ -897,7 +1064,7 @@ private enum MPEGTSRemuxer {
         }
 
         func buildAudioFormatDescription() -> CMAudioFormatDescription? {
-            guard !audioSamples.isEmpty else { return nil }
+            guard foundAACConfig || !audioSamples.isEmpty else { return nil }
             var asbd = AudioStreamBasicDescription(
                 mSampleRate: Float64(aacSampleRate),
                 mFormatID: kAudioFormatMPEG4AAC,
