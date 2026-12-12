@@ -26,6 +26,7 @@ public final class DownloadCoordinator: ObservableObject {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
         self.persistenceURL = appSupport.appendingPathComponent("BoltDownloads.json")
+        StoragePaths.migrateLegacyStagingIfNeeded()
         loadPersistedItems()
 
         torrentManager.onStatusesUpdated = { [weak self] statuses in
@@ -77,6 +78,7 @@ public final class DownloadCoordinator: ObservableObject {
                     .appendingPathComponent("hls_meta.json")
                 // Auto-resume interrupted HLS conversion on relaunch if segments already finished downloading
                 copy.state = (copy.kind == .hlsVideo && FileManager.default.fileExists(atPath: hlsMeta.path)) ? .queued : .paused
+                copy.conversionProgress = nil
                 copy.wifiBytesPerSec = 0
                 copy.cellularBytesPerSec = 0
                 copy.activeWifiConnections = 0
@@ -112,6 +114,31 @@ public final class DownloadCoordinator: ObservableObject {
         }
         saveTorrentCheckpoints()
         savePersistedItems()
+        pushActiveNotificationsOnBackground()
+    }
+
+    public func pushActiveNotificationsOnBackground() {
+        for item in items where item.state == .downloading || item.state == .verifying {
+            if item.kind == .hlsVideo && item.state == .verifying {
+                NotificationManager.shared.updateBackgroundProgress(
+                    id: item.id,
+                    title: item.title,
+                    status: item.hlsStatusText ?? "Converting to MP4...",
+                    progress: item.conversionProgress ?? 0,
+                    phaseKey: "convert",
+                    force: true
+                )
+            } else {
+                NotificationManager.shared.updateBackgroundProgress(
+                    id: item.id,
+                    title: item.title,
+                    status: item.hlsStatusText ?? "Downloading...",
+                    progress: item.totalBytes > 0 ? item.progress : nil,
+                    phaseKey: "download",
+                    force: true
+                )
+            }
+        }
     }
 
     // MARK: - Share Extension & URL Scheme Handoffs
@@ -448,7 +475,7 @@ public final class DownloadCoordinator: ObservableObject {
 
     private func scheduleQueuedHTTPDownloads() {
         let maxConcurrent = AppSettings.shared.maxConcurrentDownloads
-        let activeCount = items.filter { ($0.kind == .httpBoost || $0.kind == .hlsVideo) && $0.state == .downloading }.count
+        let activeCount = items.filter { ($0.kind == .httpBoost || $0.kind == .hlsVideo) && $0.state.isActive }.count
         var slotsAvailable = max(0, maxConcurrent - activeCount)
 
         for index in items.indices.reversed() where slotsAvailable > 0 {
@@ -473,10 +500,12 @@ public final class DownloadCoordinator: ObservableObject {
 
         items[index].state = .downloading
         items[index].errorMessage = nil
+        items[index].conversionProgress = nil
         items[index].hlsStatusText = "Starting HLS..."
         items[index].activeRunStartedAt = Date()
         items[index].updatedAt = Date()
         savePersistedItems()
+        NotificationManager.shared.requestPermissionIfNeeded()
 
         let job = HLSDownloadAndMP4Job(
             id: item.id,
@@ -497,25 +526,45 @@ public final class DownloadCoordinator: ObservableObject {
                         guard let idx = self.items.firstIndex(where: { $0.id == itemID }) else { return }
                         self.items[idx].receivedBytes = snap.totalBytesDownloaded
                         self.items[idx].totalBytes = snap.estimatedTotalBytes
-                        let wifiUp = InterfaceAvailabilityMonitor.shared.wifiAvailable
-                        if wifiUp {
-                            self.items[idx].wifiBytesPerSec = snap.bytesPerSec
-                            self.items[idx].cellularBytesPerSec = 0
-                        } else {
+
+                        if snap.phase == .converting {
+                            self.items[idx].state = .verifying
+                            self.items[idx].conversionProgress = snap.conversionProgress
                             self.items[idx].wifiBytesPerSec = 0
-                            self.items[idx].cellularBytesPerSec = snap.bytesPerSec
+                            self.items[idx].cellularBytesPerSec = 0
+                            self.items[idx].hlsStatusText = snap.statusText
+                            self.items[idx].updatedAt = Date()
+                            NotificationManager.shared.updateBackgroundProgress(
+                                id: itemID,
+                                title: self.items[idx].title,
+                                status: snap.statusText,
+                                progress: snap.conversionProgress,
+                                phaseKey: "convert"
+                            )
+                        } else {
+                            self.items[idx].state = .downloading
+                            self.items[idx].conversionProgress = nil
+                            let wifiUp = InterfaceAvailabilityMonitor.shared.wifiAvailable
+                            if wifiUp {
+                                self.items[idx].wifiBytesPerSec = snap.bytesPerSec
+                                self.items[idx].cellularBytesPerSec = 0
+                            } else {
+                                self.items[idx].wifiBytesPerSec = 0
+                                self.items[idx].cellularBytesPerSec = snap.bytesPerSec
+                            }
+                            self.items[idx].hlsStatusText = snap.statusText
+                            self.items[idx].updatedAt = Date()
+                            let pct: Double? = snap.estimatedTotalBytes > 0
+                                ? Double(snap.totalBytesDownloaded) / Double(snap.estimatedTotalBytes)
+                                : nil
+                            NotificationManager.shared.updateBackgroundProgress(
+                                id: itemID,
+                                title: self.items[idx].title,
+                                status: snap.statusText,
+                                progress: pct,
+                                phaseKey: "download"
+                            )
                         }
-                        self.items[idx].hlsStatusText = snap.statusText
-                        self.items[idx].updatedAt = Date()
-                        let pct: Double? = snap.estimatedTotalBytes > 0
-                            ? Double(snap.totalBytesDownloaded) / Double(snap.estimatedTotalBytes)
-                            : nil
-                        NotificationManager.shared.updateBackgroundProgress(
-                            id: itemID,
-                            title: self.items[idx].title,
-                            status: snap.statusText,
-                            progress: pct
-                        )
                     }
                 }
                 await MainActor.run {
@@ -610,6 +659,13 @@ public final class DownloadCoordinator: ObservableObject {
         items[idx].lastModified = snap.lastModified
         items[idx].chunks = snap.chunks
         items[idx].updatedAt = Date()
+        NotificationManager.shared.updateBackgroundProgress(
+            id: id,
+            title: items[idx].title,
+            status: "Downloading",
+            progress: items[idx].totalBytes > 0 ? items[idx].progress : nil,
+            phaseKey: "download"
+        )
     }
 
     private func finishHTTPDownload(id: UUID, stagedURL: URL, filename: String, totalBytes: Int64) async {
@@ -636,6 +692,8 @@ public final class DownloadCoordinator: ObservableObject {
             items[idx].localRelativePath = relPath
             items[idx].totalBytes = max(totalBytes, items[idx].receivedBytes)
             items[idx].receivedBytes = items[idx].totalBytes
+            items[idx].conversionProgress = nil
+            items[idx].hlsStatusText = nil
             items[idx].wifiBytesPerSec = 0
             items[idx].cellularBytesPerSec = 0
             items[idx].activeWifiConnections = 0
@@ -988,6 +1046,7 @@ public final class DownloadCoordinator: ObservableObject {
         activeHLSTasks[id]?.cancel()
         activeHLSJobs.removeValue(forKey: id)
         activeHLSTasks.removeValue(forKey: id)
+        NotificationManager.shared.clearNotification(id: id)
 
         if item.kind == .torrent, let hash = item.torrentStats?.infoHash, !hash.isEmpty {
             torrentManager.remove(infoHash: hash, deleteFiles: removeFiles)

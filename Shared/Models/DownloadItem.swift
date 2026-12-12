@@ -160,6 +160,7 @@ public struct DownloadItem: Identifiable, Codable, Equatable {
     public var torrentStats: TorrentLiveStats?
     public var resumeDataPath: String?
     public var hlsStatusText: String?
+    public var conversionProgress: Double?
     public var cookieHeader: String?
     public var userAgent: String?
 
@@ -168,13 +169,16 @@ public struct DownloadItem: Identifiable, Codable, Equatable {
     }
 
     public var progress: Double {
+        if kind == .hlsVideo && state == .verifying, let cp = conversionProgress {
+            return min(1.0, max(0.0, cp))
+        }
         guard totalBytes > 0 else { return 0 }
         return min(1.0, Double(receivedBytes) / Double(totalBytes))
     }
 
     public func elapsedSeconds(at now: Date = Date()) -> TimeInterval {
         var total = accumulatedElapsedSeconds
-        if state == .downloading, let started = activeRunStartedAt {
+        if state.isActive, let started = activeRunStartedAt {
             total += max(0, now.timeIntervalSince(started))
         }
         return total
@@ -245,7 +249,7 @@ public struct DownloadItem: Identifiable, Codable, Equatable {
         case localRelativePath, exportedLocationName, errorMessage, createdAt, updatedAt
         case supportsByteRanges, eTag, lastModified, partsTargetCount
         case accumulatedElapsedSeconds, activeRunStartedAt
-        case chunks, torrentStats, resumeDataPath, hlsStatusText, cookieHeader, userAgent
+        case chunks, torrentStats, resumeDataPath, hlsStatusText, conversionProgress, cookieHeader, userAgent
     }
 
     public init(from decoder: Decoder) throws {
@@ -280,6 +284,7 @@ public struct DownloadItem: Identifiable, Codable, Equatable {
         torrentStats = try c.decodeIfPresent(TorrentLiveStats.self, forKey: .torrentStats)
         resumeDataPath = try c.decodeIfPresent(String.self, forKey: .resumeDataPath)
         hlsStatusText = try c.decodeIfPresent(String.self, forKey: .hlsStatusText)
+        conversionProgress = try c.decodeIfPresent(Double.self, forKey: .conversionProgress)
         cookieHeader = try c.decodeIfPresent(String.self, forKey: .cookieHeader)
         userAgent = try c.decodeIfPresent(String.self, forKey: .userAgent)
     }

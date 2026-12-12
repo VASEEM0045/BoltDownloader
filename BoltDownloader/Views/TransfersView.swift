@@ -456,7 +456,7 @@ private struct TransferCardView: View {
                 Spacer()
 
                 Menu {
-                    if item.state == .downloading || item.state == .queued {
+                    if item.state == .downloading || item.state == .queued || item.state == .verifying {
                         Button { coordinator.pause(id: item.id) } label: {
                             Label("Pause", systemImage: "pause.fill")
                         }
@@ -568,6 +568,12 @@ private struct TransferCardView: View {
                             .foregroundStyle(tokens.cellularAccent)
                             .lineLimit(1)
                     }
+                } else if item.kind == .hlsVideo && item.state == .verifying {
+                    let pct = Int(((item.conversionProgress ?? 0) * 100).rounded())
+                    Text("Converting MP4 · \(pct)%")
+                        .font(tokens.telemetryFont(size: 11, weight: .bold).monospacedDigit())
+                        .foregroundStyle(tokens.cellularAccent)
+                        .lineLimit(1)
                 } else {
                     Text("\(Int(item.progress * 100))%")
                         .font(tokens.telemetryFont(size: 11, weight: .bold).monospacedDigit())
@@ -578,7 +584,7 @@ private struct TransferCardView: View {
             .frame(height: 16)
 
             // Elapsed Time, ETA & Part Details (Req #5)
-            TimelineView(.periodic(from: .now, by: item.state == .downloading ? 1.0 : 60.0)) { context in
+            TimelineView(.periodic(from: .now, by: item.state.isActive ? 1.0 : 60.0)) { context in
                 let elapsed = FileTypeHelper.formatDuration(item.elapsedSeconds(at: context.date))
                 let etaText: String = {
                     if let eta = item.estimatedRemainingSeconds {
@@ -673,7 +679,8 @@ private struct TransferCardView: View {
             case .verifying: return tokens.cellularAccent
             }
         }()
-        return Text(item.state.rawValue.uppercased())
+        let label = (item.kind == .hlsVideo && item.state == .verifying) ? "CONVERTING" : item.state.rawValue.uppercased()
+        return Text(label)
             .font(.system(size: 9, weight: .bold))
             .padding(.horizontal, 6)
             .padding(.vertical, 2)

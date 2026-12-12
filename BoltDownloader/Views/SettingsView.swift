@@ -377,7 +377,7 @@ struct SettingsView: View {
                                     Text("Resume Temp Data")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(tokens.textPrimary)
-                                    Text("\(ByteCountFormatter.string(fromByteCount: resumeTempBytes, countStyle: .file)) · Partial chunks & .fastresume")
+                                    Text("\(ByteCountFormatter.string(fromByteCount: resumeTempBytes, countStyle: .file)) · Bolt Downloader/Chunks & .fastresume")
                                         .font(.caption2)
                                         .foregroundStyle(tokens.textSecondary)
                                 }

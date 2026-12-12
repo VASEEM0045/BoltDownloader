@@ -42,10 +42,27 @@ public enum StoragePaths {
     }
 
     public static var stagingDirectory: URL {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        let url = caches.appendingPathComponent("APFSStaging", isDirectory: true)
+        let url = documentsDirectory.appendingPathComponent("Chunks", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
+    }
+
+    public static func migrateLegacyStagingIfNeeded() {
+        let fm = FileManager.default
+        let legacy = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("APFSStaging", isDirectory: true)
+        guard fm.fileExists(atPath: legacy.path),
+              let entries = try? fm.contentsOfDirectory(at: legacy, includingPropertiesForKeys: nil) else {
+            return
+        }
+        let destRoot = stagingDirectory
+        for src in entries {
+            let dst = destRoot.appendingPathComponent(src.lastPathComponent)
+            if !fm.fileExists(atPath: dst.path) {
+                try? fm.moveItem(at: src, to: dst)
+            }
+        }
+        try? fm.removeItem(at: legacy)
     }
 
     public static func vaultURL(for relativePath: String) -> URL {

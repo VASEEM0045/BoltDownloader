@@ -9,6 +9,7 @@ struct BoltDownloaderApp: App {
     @StateObject private var interfaceMonitor = InterfaceAvailabilityMonitor.shared
 
     init() {
+        _ = NotificationManager.shared
         BackgroundKeepAliveManager.shared.registerBackgroundTasks()
     }
 
