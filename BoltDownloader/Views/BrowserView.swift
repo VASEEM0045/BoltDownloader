@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 
 struct BrowserView: View {
@@ -1265,6 +1266,11 @@ private struct BrowserLibrarySheet: View {
 
     @State private var section = 0
     @State private var query = ""
+    @State private var showingBackupExporter = false
+    @State private var showingBackupImporter = false
+    @State private var backupDocument = BoltJSONBackupDocument()
+    @State private var backupAlertTitle = "Browser Backup"
+    @State private var backupAlertMessage: String?
 
     var body: some View {
         let tokens = themeManager.tokens
@@ -1373,18 +1379,91 @@ private struct BrowserLibrarySheet: View {
             .navigationTitle(section == 0 ? "Bookmarks" : "History")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if section == 1 && !browser.history.isEmpty {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button("Clear", role: .destructive) {
-                            browser.clearHistory()
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        Button {
+                            if let data = browser.makeBrowserBackupData() {
+                                backupDocument = BoltJSONBackupDocument(data: data)
+                                showingBackupExporter = true
+                            }
+                        } label: {
+                            Label("Export Bookmarks & History", systemImage: "square.and.arrow.up")
                         }
+
+                        Button {
+                            showingBackupImporter = true
+                        } label: {
+                            Label("Restore from Files App", systemImage: "square.and.arrow.down")
+                        }
+
+                        if section == 1 && !browser.history.isEmpty {
+                            Divider()
+                            Button(role: .destructive) {
+                                browser.clearHistory()
+                            } label: {
+                                Label("Clear History", systemImage: "trash")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down.circle")
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                 }
             }
+            .fileExporter(
+                isPresented: $showingBackupExporter,
+                document: backupDocument,
+                contentType: .json,
+                defaultFilename: "BoltBrowserBackup-\(Self.backupDateString())"
+            ) { result in
+                switch result {
+                case .success:
+                    backupAlertTitle = "Export Complete"
+                    backupAlertMessage = "Saved \(browser.bookmarks.count) bookmarks and \(browser.history.count) history entries to Files app."
+                case .failure(let error):
+                    backupAlertTitle = "Export Failed"
+                    backupAlertMessage = error.localizedDescription
+                }
+            }
+            .fileImporter(
+                isPresented: $showingBackupImporter,
+                allowedContentTypes: [.json],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    guard let fileURL = urls.first else { return }
+                    do {
+                        let counts = try browser.restoreBrowserBackup(from: fileURL)
+                        backupAlertTitle = "Restore Complete"
+                        backupAlertMessage = "Restored \(counts.bookmarksAdded) new bookmarks and \(counts.historyAdded) new history entries."
+                    } catch {
+                        backupAlertTitle = "Restore Failed"
+                        backupAlertMessage = error.localizedDescription
+                    }
+                case .failure(let error):
+                    backupAlertTitle = "Restore Failed"
+                    backupAlertMessage = error.localizedDescription
+                }
+            }
+            .alert(backupAlertTitle, isPresented: Binding(
+                get: { backupAlertMessage != nil },
+                set: { if !$0 { backupAlertMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) { backupAlertMessage = nil }
+            } message: {
+                Text(backupAlertMessage ?? "")
+            }
         }
+    }
+
+    private static func backupDateString() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: Date())
     }
 }
 

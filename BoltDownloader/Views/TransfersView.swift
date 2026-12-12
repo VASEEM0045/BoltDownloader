@@ -464,6 +464,16 @@ private struct TransferCardView: View {
                             Label("Resume", systemImage: "play.fill")
                         }
                     }
+                    if item.kind == .httpBoost && item.state != .completed {
+                        Button {
+                            coordinator.toggleBoost(id: item.id)
+                        } label: {
+                            Label(
+                                item.boostEnabled ? "Disable Boost" : "Boost (Wi-Fi + Cell)",
+                                systemImage: item.boostEnabled ? "bolt.slash.fill" : "bolt.fill"
+                            )
+                        }
+                    }
                     if (item.kind == .httpBoost || item.kind == .hlsVideo) && (item.state == .paused || item.state == .failed) {
                         Button(action: onUpdateExpiredLinkDirect) {
                             Label("Refresh Link (Paste URL)", systemImage: "link.badge.plus")
@@ -531,14 +541,25 @@ private struct TransferCardView: View {
 
                 if item.state == .downloading {
                     if item.kind == .httpBoost {
-                        Text("W \(settings.speedUnit.format(bytesPerSec: item.wifiBytesPerSec)) · C \(settings.speedUnit.format(bytesPerSec: item.cellularBytesPerSec))")
+                        let speedText: String = {
+                            if item.wifiBytesPerSec > 0 && item.cellularBytesPerSec > 0 {
+                                return "W \(settings.speedUnit.format(bytesPerSec: item.wifiBytesPerSec)) · C \(settings.speedUnit.format(bytesPerSec: item.cellularBytesPerSec))"
+                            } else if item.cellularBytesPerSec > 0 || (!interfaceMonitor.wifiAvailable && interfaceMonitor.cellularAvailable) {
+                                return "Cell \(settings.speedUnit.format(bytesPerSec: item.cellularBytesPerSec))"
+                            } else {
+                                return "Wi-Fi \(settings.speedUnit.format(bytesPerSec: item.wifiBytesPerSec))"
+                            }
+                        }()
+                        Text(speedText)
                             .font(tokens.telemetryFont(size: 11, weight: .bold).monospacedDigit())
-                            .foregroundStyle(tokens.accent)
+                            .foregroundStyle((item.cellularBytesPerSec > 0 && item.wifiBytesPerSec <= 0) ? tokens.cellularAccent : tokens.accent)
                             .lineLimit(1)
                     } else if item.kind == .hlsVideo {
-                        Text("\(settings.speedUnit.format(bytesPerSec: item.wifiBytesPerSec)) · \(item.hlsStatusText ?? "HLS")")
+                        let activeSpd = max(item.wifiBytesPerSec, item.cellularBytesPerSec)
+                        let radioPrefix = (!interfaceMonitor.wifiAvailable && interfaceMonitor.cellularAvailable) ? "Cell" : "Wi-Fi"
+                        Text("\(radioPrefix) \(settings.speedUnit.format(bytesPerSec: activeSpd)) · \(item.hlsStatusText ?? "HLS")")
                             .font(tokens.telemetryFont(size: 11, weight: .bold).monospacedDigit())
-                            .foregroundStyle(tokens.accent)
+                            .foregroundStyle((!interfaceMonitor.wifiAvailable && interfaceMonitor.cellularAvailable) ? tokens.cellularAccent : tokens.accent)
                             .lineLimit(1)
                     } else if let st = item.torrentStats {
                         Text("\(settings.speedUnit.format(bytesPerSec: item.wifiBytesPerSec)) · \(st.peersConnected)p/\(st.seedsConnected)s")

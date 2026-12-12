@@ -13,6 +13,7 @@ public final class DownloadCoordinator: ObservableObject {
     @Published public var pendingTorrentPreview: PendingTorrentPreview?
     @Published public var refreshingLinkForItemID: UUID?
     @Published public var requestedBrowserNavigationURL: String?
+    @Published public private(set) var isBackupInProgress = false
 
     private let torrentManager = TorrentManager()
     private var activeBoostJobs: [UUID: DualBoostJob] = [:]
@@ -496,7 +497,14 @@ public final class DownloadCoordinator: ObservableObject {
                         guard let idx = self.items.firstIndex(where: { $0.id == itemID }) else { return }
                         self.items[idx].receivedBytes = snap.totalBytesDownloaded
                         self.items[idx].totalBytes = snap.estimatedTotalBytes
-                        self.items[idx].wifiBytesPerSec = snap.bytesPerSec
+                        let wifiUp = InterfaceAvailabilityMonitor.shared.wifiAvailable
+                        if wifiUp {
+                            self.items[idx].wifiBytesPerSec = snap.bytesPerSec
+                            self.items[idx].cellularBytesPerSec = 0
+                        } else {
+                            self.items[idx].wifiBytesPerSec = 0
+                            self.items[idx].cellularBytesPerSec = snap.bytesPerSec
+                        }
                         self.items[idx].hlsStatusText = snap.statusText
                         self.items[idx].updatedAt = Date()
                         let pct: Double? = snap.estimatedTotalBytes > 0
@@ -742,6 +750,33 @@ public final class DownloadCoordinator: ObservableObject {
         }
     }
 
+    public func toggleBoost(id: UUID) {
+        guard let idx = items.firstIndex(where: { $0.id == id }),
+              items[idx].kind == .httpBoost else { return }
+        let enabling = !items[idx].boostEnabled
+        items[idx].boostEnabled = enabling
+        if enabling && items[idx].partsTargetCount < 4 {
+            items[idx].partsTargetCount = max(4, AppSettings.shared.downloadPartsCount)
+        }
+        items[idx].updatedAt = Date()
+        savePersistedItems()
+
+        // If currently downloading, restart cleanly from saved byte checkpoint so Cell + Wi-Fi workers engage immediately
+        if items[idx].state == .downloading {
+            if let job = activeBoostJobs[id] {
+                Task {
+                    await job.cancel()
+                    await MainActor.run {
+                        self.resume(id: id)
+                    }
+                }
+            }
+        } else if items[idx].state == .paused || items[idx].state == .failed {
+            resume(id: id)
+        }
+        bannerMessage = enabling ? "Dual-Radio Boost (Wi-Fi + Cell) enabled." : "Switched task to single-path mode."
+    }
+
     public func setDisableTorrentSeeding(_ disabled: Bool) {
         torrentManager.setDisableSeedingPermanently(disabled)
         if disabled {
@@ -981,6 +1016,245 @@ public final class DownloadCoordinator: ObservableObject {
     public func saveTorrentCheckpoints() {
         let hashes = items.compactMap { $0.kind == .torrent ? $0.torrentStats?.infoHash : nil }
         torrentManager.saveAllResumeData(hashes: hashes)
+    }
+
+    // MARK: - Files App Backup & Restore (Downloaded Files & Metadata)
+
+    public func exportDownloadedDataBackup(toParentFolder folderURL: URL) async throws -> (taskCount: Int, fileCount: Int, totalBytes: Int64, folderName: String) {
+        isBackupInProgress = true
+        defer { isBackupInProgress = false }
+
+        saveTorrentCheckpoints()
+        savePersistedItems()
+
+        let accessed = folderURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { folderURL.stopAccessingSecurityScopedResource() }
+        }
+
+        let itemsSnapshot = items
+        let vaultDir = StoragePaths.vaultDirectory
+        let torrentsDir = StoragePaths.torrentsDirectory
+        let resumeDir = StoragePaths.resumeDirectory
+
+        let result = try await Task.detached(priority: .utility) { () -> (taskCount: Int, fileCount: Int, totalBytes: Int64, folderName: String) in
+            let fm = FileManager.default
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyy-MM-dd_HHmmss"
+            let folderName = "BoltDownloadsBackup_\(formatter.string(from: Date()))"
+            let backupRoot = folderURL.appendingPathComponent(folderName, isDirectory: true)
+            try fm.createDirectory(at: backupRoot, withIntermediateDirectories: true)
+
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted]
+            let jsonData = try encoder.encode(itemsSnapshot)
+            let manifestURL = backupRoot.appendingPathComponent("BoltDownloads.json")
+            try jsonData.write(to: manifestURL, options: .atomic)
+
+            var totalFiles = 0
+            var totalBytes: Int64 = 0
+
+            let pairs: [(URL, URL)] = [
+                (vaultDir, backupRoot.appendingPathComponent("Vault", isDirectory: true)),
+                (torrentsDir, backupRoot.appendingPathComponent("Torrents", isDirectory: true)),
+                (resumeDir, backupRoot.appendingPathComponent("BoltResume", isDirectory: true))
+            ]
+
+            for (srcDir, dstDir) in pairs where fm.fileExists(atPath: srcDir.path) {
+                let stats = try Self.copyDirectoryTree(from: srcDir, to: dstDir)
+                totalFiles += stats.files
+                totalBytes += stats.bytes
+            }
+
+            return (taskCount: itemsSnapshot.count, fileCount: totalFiles, totalBytes: totalBytes, folderName: folderName)
+        }.value
+
+        let sizeStr = ByteCountFormatter.string(fromByteCount: result.totalBytes, countStyle: .file)
+        bannerMessage = "Exported \(result.taskCount) downloads (\(result.fileCount) files, \(sizeStr)) to \(result.folderName)."
+        return result
+    }
+
+    public func restoreDownloadedDataBackup(fromFolder selectedFolderURL: URL) async throws -> (tasksAdded: Int, filesRestored: Int) {
+        isBackupInProgress = true
+        defer { isBackupInProgress = false }
+
+        let accessed = selectedFolderURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { selectedFolderURL.stopAccessingSecurityScopedResource() }
+        }
+
+        let existingIDs = Set(items.map(\.id))
+
+        let restored = try await Task.detached(priority: .utility) { () -> (newItems: [DownloadItem], filesRestored: Int) in
+            let fm = FileManager.default
+            let backupRoot: URL
+            let directManifest = selectedFolderURL.appendingPathComponent("BoltDownloads.json")
+            if fm.fileExists(atPath: directManifest.path) {
+                backupRoot = selectedFolderURL
+            } else {
+                let children = (try? fm.contentsOfDirectory(at: selectedFolderURL, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+                let candidate = children
+                    .filter { url in
+                        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                        return isDir && fm.fileExists(atPath: url.appendingPathComponent("BoltDownloads.json").path)
+                    }
+                    .sorted { $0.lastPathComponent > $1.lastPathComponent }
+                    .first
+                guard let candidate else {
+                    throw NSError(
+                        domain: "BoltDownloadsBackup",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "No BoltDownloads.json found. Select a BoltDownloadsBackup folder or its parent folder."]
+                    )
+                }
+                backupRoot = candidate
+            }
+
+            let manifestURL = backupRoot.appendingPathComponent("BoltDownloads.json")
+            let data = try Data(contentsOf: manifestURL)
+            let decodedItems = try JSONDecoder().decode([DownloadItem].self, from: data)
+
+            let backupVaultDir = backupRoot.appendingPathComponent("Vault", isDirectory: true)
+            let backupTorrentsDir = backupRoot.appendingPathComponent("Torrents", isDirectory: true)
+            let backupResumeDir = backupRoot.appendingPathComponent("BoltResume", isDirectory: true)
+
+            let localVaultDir = StoragePaths.vaultDirectory
+            let localTorrentsDir = StoragePaths.torrentsDirectory
+            let localResumeDir = StoragePaths.resumeDirectory
+            try? fm.createDirectory(at: localVaultDir, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: localTorrentsDir, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: localResumeDir, withIntermediateDirectories: true)
+
+            var newItems: [DownloadItem] = []
+            var filesRestored = 0
+
+            for var item in decodedItems {
+                let isDuplicateID = existingIDs.contains(item.id)
+
+                if let rel = item.localRelativePath, !rel.isEmpty {
+                    let srcFile = backupVaultDir.appendingPathComponent(rel)
+                    if fm.fileExists(atPath: srcFile.path) {
+                        let initialDst = StoragePaths.vaultURL(for: rel)
+                        if fm.fileExists(atPath: initialDst.path) {
+                            if !isDuplicateID {
+                                let uniqueRel = StoragePaths.uniqueVaultRelativePath(for: (rel as NSString).lastPathComponent)
+                                let uniqueDst = StoragePaths.vaultURL(for: uniqueRel)
+                                try? fm.createDirectory(at: uniqueDst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                                try fm.copyItem(at: srcFile, to: uniqueDst)
+                                item.localRelativePath = uniqueRel
+                                filesRestored += 1
+                            }
+                        } else {
+                            try? fm.createDirectory(at: initialDst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                            try fm.copyItem(at: srcFile, to: initialDst)
+                            filesRestored += 1
+                        }
+                    }
+                }
+
+                if item.kind == .torrent {
+                    let srcTorrentDir = backupTorrentsDir.appendingPathComponent(item.id.uuidString, isDirectory: true)
+                    let dstTorrentDir = localTorrentsDir.appendingPathComponent(item.id.uuidString, isDirectory: true)
+                    if fm.fileExists(atPath: srcTorrentDir.path) && !fm.fileExists(atPath: dstTorrentDir.path) {
+                        let stats = try Self.copyDirectoryTree(from: srcTorrentDir, to: dstTorrentDir)
+                        filesRestored += stats.files
+                    }
+                }
+
+                if item.kind != .torrent && (item.state == .downloading || item.state == .verifying) {
+                    if let rel = item.localRelativePath, fm.fileExists(atPath: StoragePaths.vaultURL(for: rel).path) {
+                        item.state = .completed
+                    } else {
+                        item.state = .paused
+                    }
+                    item.wifiBytesPerSec = 0
+                    item.cellularBytesPerSec = 0
+                    item.activeWifiConnections = 0
+                    item.activeCellularConnections = 0
+                    item.activeRunStartedAt = nil
+                }
+
+                if !isDuplicateID {
+                    newItems.append(item)
+                }
+            }
+
+            if fm.fileExists(atPath: backupResumeDir.path) {
+                let resumeFiles = (try? fm.contentsOfDirectory(at: backupResumeDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+                for src in resumeFiles {
+                    let dst = localResumeDir.appendingPathComponent(src.lastPathComponent)
+                    if !fm.fileExists(atPath: dst.path) {
+                        try? fm.copyItem(at: src, to: dst)
+                    }
+                }
+            }
+
+            // Copy any remaining Vault files from backup if their target path doesn't already exist
+            if fm.fileExists(atPath: backupVaultDir.path),
+               let enumerator = fm.enumerator(at: backupVaultDir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+                let basePrefix = backupVaultDir.standardizedFileURL.path
+                while let next = enumerator.nextObject() as? URL {
+                    let isRegular = (try? next.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
+                    guard isRegular else { continue }
+                    let fullPath = next.standardizedFileURL.path
+                    guard fullPath.hasPrefix(basePrefix) else { continue }
+                    let rel = String(fullPath.dropFirst(basePrefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    guard !rel.isEmpty else { continue }
+                    let dst = localVaultDir.appendingPathComponent(rel)
+                    if !fm.fileExists(atPath: dst.path) {
+                        try? fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        if (try? fm.copyItem(at: next, to: dst)) != nil {
+                            filesRestored += 1
+                        }
+                    }
+                }
+            }
+
+            return (newItems: newItems, filesRestored: filesRestored)
+        }.value
+
+        if !restored.newItems.isEmpty {
+            items.insert(contentsOf: restored.newItems, at: 0)
+            savePersistedItems()
+            restoreTorrents()
+        }
+
+        bannerMessage = "Restored \(restored.newItems.count) downloads & \(restored.filesRestored) files from backup."
+        return (tasksAdded: restored.newItems.count, filesRestored: restored.filesRestored)
+    }
+
+    nonisolated private static func copyDirectoryTree(from sourceDir: URL, to destDir: URL) throws -> (files: Int, bytes: Int64) {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: destDir.path) {
+            try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+        }
+        let entries = try fm.contentsOfDirectory(
+            at: sourceDir,
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        )
+        var fileCount = 0
+        var totalBytes: Int64 = 0
+        for src in entries {
+            let name = src.lastPathComponent
+            if name == ".DS_Store" { continue }
+            let vals = try src.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey])
+            let dst = destDir.appendingPathComponent(name)
+            if vals.isDirectory == true {
+                let sub = try copyDirectoryTree(from: src, to: dst)
+                fileCount += sub.files
+                totalBytes += sub.bytes
+            } else if vals.isRegularFile == true {
+                if fm.fileExists(atPath: dst.path) {
+                    try fm.removeItem(at: dst)
+                }
+                try fm.copyItem(at: src, to: dst)
+                fileCount += 1
+                totalBytes += Int64(vals.fileSize ?? 0)
+            }
+        }
+        return (fileCount, totalBytes)
     }
 
     // MARK: - Torrent Polling Merge (Active + Pending Magnet Preview)

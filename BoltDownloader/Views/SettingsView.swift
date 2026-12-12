@@ -1,11 +1,33 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+private enum StudioPickerMode {
+    case usbFolder
+    case browserRestoreJSON
+    case downloadsExportFolder
+    case downloadsRestoreFolder
+
+    var allowedTypes: [UTType] {
+        switch self {
+        case .browserRestoreJSON:
+            return [.json]
+        case .usbFolder, .downloadsExportFolder, .downloadsRestoreFolder:
+            return [.folder]
+        }
+    }
+}
+
 struct SettingsView: View {
     @EnvironmentObject private var themeManager: ThemeManager
     @EnvironmentObject private var coordinator: DownloadCoordinator
     @EnvironmentObject private var settings: AppSettings
-    @State private var showingFolderPicker = false
+    @StateObject private var browser = BoltBrowserStore.shared
+    @State private var showingFilePicker = false
+    @State private var activePickerMode: StudioPickerMode = .usbFolder
+    @State private var showingBrowserBackupExporter = false
+    @State private var browserBackupDoc = BoltJSONBackupDocument()
+    @State private var backupAlertTitle = "Backup & Restore"
+    @State private var backupAlertMessage: String?
     @State private var copiedShortcutHint: String?
     @State private var appCacheBytes: Int64 = 0
     @State private var resumeTempBytes: Int64 = 0
@@ -261,7 +283,7 @@ struct SettingsView: View {
                                 }
                                 Spacer()
                                 Button("Choose") {
-                                    showingFolderPicker = true
+                                    openPicker(.usbFolder)
                                 }
                                 .buttonStyle(.bordered)
                             }
@@ -373,6 +395,102 @@ struct SettingsView: View {
                         .padding(14)
                         .boltCard(tokens)
 
+                        // Backup & Restore to Apple Files App
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                Text("BACKUP & RESTORE (FILES APP)")
+                                    .font(.caption.weight(.bold))
+                                    .tracking(1.0)
+                                    .foregroundStyle(tokens.textSecondary)
+                                Spacer()
+                                if coordinator.isBackupInProgress {
+                                    ProgressView()
+                                        .scaleEffect(0.8)
+                                }
+                            }
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Bookmarks & Browser History")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(tokens.textPrimary)
+                                        Text("\(browser.bookmarks.count) bookmarks · \(browser.history.count) history entries")
+                                            .font(.caption2)
+                                            .foregroundStyle(tokens.textSecondary)
+                                    }
+                                    Spacer()
+                                }
+
+                                HStack(spacing: 10) {
+                                    Button {
+                                        if let data = browser.makeBrowserBackupData() {
+                                            browserBackupDoc = BoltJSONBackupDocument(data: data)
+                                            showingBrowserBackupExporter = true
+                                        }
+                                    } label: {
+                                        Label("Export JSON", systemImage: "square.and.arrow.up")
+                                            .font(.caption.weight(.bold))
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(tokens.accent)
+
+                                    Button {
+                                        openPicker(.browserRestoreJSON)
+                                    } label: {
+                                        Label("Restore JSON", systemImage: "square.and.arrow.down")
+                                            .font(.caption.weight(.bold))
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(tokens.success)
+                                }
+                            }
+
+                            Divider().overlay(tokens.border)
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Downloaded Files & Task Data")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(tokens.textPrimary)
+                                        Text("\(coordinator.items.count) tasks · Exports Vault files, Torrents & metadata to Files folder")
+                                            .font(.caption2)
+                                            .foregroundStyle(tokens.textSecondary)
+                                    }
+                                    Spacer()
+                                }
+
+                                HStack(spacing: 10) {
+                                    Button {
+                                        openPicker(.downloadsExportFolder)
+                                    } label: {
+                                        Label("Export Data", systemImage: "folder.badge.plus")
+                                            .font(.caption.weight(.bold))
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(tokens.accent)
+                                    .disabled(coordinator.isBackupInProgress)
+
+                                    Button {
+                                        openPicker(.downloadsRestoreFolder)
+                                    } label: {
+                                        Label("Restore Data", systemImage: "arrow.clockwise.circle")
+                                            .font(.caption.weight(.bold))
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(tokens.success)
+                                    .disabled(coordinator.isBackupInProgress)
+                                }
+                            }
+                        }
+                        .padding(14)
+                        .boltCard(tokens)
+
                         Text("Bolt Downloader v1.0.0 · Strict iOS 17.0+ · TrollStore Build")
                             .font(tokens.telemetryFont(size: 11, weight: .medium))
                             .foregroundStyle(tokens.textSecondary)
@@ -397,21 +515,106 @@ struct SettingsView: View {
             } message: {
                 Text("Deletes temporary partial chunks (.boltpart), HLS segments, and .fastresume metadata. Completed Vault files remain untouched.")
             }
+            .fileExporter(
+                isPresented: $showingBrowserBackupExporter,
+                document: browserBackupDoc,
+                contentType: .json,
+                defaultFilename: "BoltBrowserBackup-\(Self.backupDateString())"
+            ) { result in
+                switch result {
+                case .success:
+                    backupAlertTitle = "Export Complete"
+                    backupAlertMessage = "Saved \(browser.bookmarks.count) bookmarks and \(browser.history.count) history entries to Files app."
+                case .failure(let error):
+                    backupAlertTitle = "Export Failed"
+                    backupAlertMessage = error.localizedDescription
+                }
+            }
             .fileImporter(
-                isPresented: $showingFolderPicker,
-                allowedContentTypes: [.folder],
+                isPresented: $showingFilePicker,
+                allowedContentTypes: activePickerMode.allowedTypes,
                 allowsMultipleSelection: false
             ) { result in
-                if case .success(let urls) = result, let folderURL = urls.first {
-                    let access = folderURL.startAccessingSecurityScopedResource()
-                    defer { if access { folderURL.stopAccessingSecurityScopedResource() } }
-                    if let bookmark = try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
-                        settings.usbExportBookmark = bookmark
-                        settings.usbExportFolderName = folderURL.lastPathComponent
+                handlePickerResult(result)
+            }
+            .alert(backupAlertTitle, isPresented: Binding(
+                get: { backupAlertMessage != nil },
+                set: { if !$0 { backupAlertMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) { backupAlertMessage = nil }
+            } message: {
+                Text(backupAlertMessage ?? "")
+            }
+        }
+    }
+
+    private func openPicker(_ mode: StudioPickerMode) {
+        activePickerMode = mode
+        DispatchQueue.main.async {
+            showingFilePicker = true
+        }
+    }
+
+    private func handlePickerResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            backupAlertTitle = "Picker Failed"
+            backupAlertMessage = error.localizedDescription
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            switch activePickerMode {
+            case .usbFolder:
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                if let bookmark = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+                    settings.usbExportBookmark = bookmark
+                    settings.usbExportFolderName = url.lastPathComponent
+                }
+
+            case .browserRestoreJSON:
+                do {
+                    let counts = try browser.restoreBrowserBackup(from: url)
+                    backupAlertTitle = "Browser Restore Complete"
+                    backupAlertMessage = "Restored \(counts.bookmarksAdded) new bookmarks and \(counts.historyAdded) new history entries."
+                } catch {
+                    backupAlertTitle = "Browser Restore Failed"
+                    backupAlertMessage = error.localizedDescription
+                }
+
+            case .downloadsExportFolder:
+                Task {
+                    do {
+                        let summary = try await coordinator.exportDownloadedDataBackup(toParentFolder: url)
+                        let sizeStr = ByteCountFormatter.string(fromByteCount: summary.totalBytes, countStyle: .file)
+                        backupAlertTitle = "Downloads Backup Exported"
+                        backupAlertMessage = "Created \(summary.folderName) with \(summary.taskCount) downloads (\(summary.fileCount) files, \(sizeStr))."
+                    } catch {
+                        backupAlertTitle = "Downloads Export Failed"
+                        backupAlertMessage = error.localizedDescription
+                    }
+                }
+
+            case .downloadsRestoreFolder:
+                Task {
+                    do {
+                        let summary = try await coordinator.restoreDownloadedDataBackup(fromFolder: url)
+                        refreshStorageStats()
+                        backupAlertTitle = "Downloads Restored"
+                        backupAlertMessage = "Restored \(summary.tasksAdded) download entries and \(summary.filesRestored) files into Vault."
+                    } catch {
+                        backupAlertTitle = "Downloads Restore Failed"
+                        backupAlertMessage = error.localizedDescription
                     }
                 }
             }
         }
+    }
+
+    private static func backupDateString() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: Date())
     }
 
     private func refreshStorageStats() {
@@ -463,5 +666,22 @@ struct SettingsView: View {
                     .strokeBorder(selected ? activeTokens.accent : preview.border, lineWidth: selected ? 2 : 1)
             )
         }
+    }
+}
+
+struct BoltJSONBackupDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    var data: Data
+
+    init(data: Data = Data()) {
+        self.data = data
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        self.data = configuration.file.regularFileContents ?? Data()
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
     }
 }

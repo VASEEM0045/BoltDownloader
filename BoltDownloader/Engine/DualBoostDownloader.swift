@@ -28,7 +28,9 @@ public final class InterfaceAvailabilityMonitor: ObservableObject {
             }
         }
         cellularMonitor.pathUpdateHandler = { [weak self] path in
-            let satisfied = (path.status == .satisfied)
+            // On iOS when Wi-Fi is primary, Cellular often reports `.requiresConnection` (dormant but ready on demand)
+            let satisfied = (path.status == .satisfied || path.status == .requiresConnection)
+                && path.unsatisfiedReason != .cellularDenied
             Task { @MainActor [weak self] in
                 self?.cellularAvailable = satisfied
             }
@@ -36,6 +38,16 @@ public final class InterfaceAvailabilityMonitor: ObservableObject {
         generalMonitor.start(queue: queue)
         wifiMonitor.start(queue: queue)
         cellularMonitor.start(queue: queue)
+
+        // Seed initial state synchronously from currentPath
+        let initAny = (generalMonitor.currentPath.status == .satisfied)
+        let initWifi = (wifiMonitor.currentPath.status == .satisfied)
+        let initCellPath = cellularMonitor.currentPath
+        let initCell = (initCellPath.status == .satisfied || initCellPath.status == .requiresConnection)
+            && initCellPath.unsatisfiedReason != .cellularDenied
+        self.anyNetworkAvailable = initAny
+        self.wifiAvailable = initWifi
+        self.cellularAvailable = initCell
     }
 }
 
@@ -462,18 +474,21 @@ public actor DualBoostJob {
         let scheme = currentURL.scheme?.lowercased()
         let canUseRawCell = boostEnabled && wifiAvail && cellAvail && (scheme == "https" || scheme == "http")
         let partCap = max(1, chunks.filter { !$0.isComplete }.count)
-        let primaryWorkers = min(partCap, max(1, wifiMaxStreams))
-        let cellWorkers = canUseRawCell ? min(partCap, max(1, cellularMaxStreams)) : 0
+        let cellWorkers = (canUseRawCell && partCap >= 2) ? min(max(1, partCap / 2), max(1, cellularMaxStreams)) : 0
+        let primaryWorkers = min(max(1, partCap - cellWorkers), max(1, wifiMaxStreams))
 
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for _ in 0..<primaryWorkers {
-                group.addTask {
-                    try await self.workerLoop(lane: .wifiActive, preferStrictWifi: canUseRawCell, writer: writer)
+            let maxCount = max(primaryWorkers, cellWorkers)
+            for i in 0..<maxCount {
+                if i < cellWorkers {
+                    group.addTask {
+                        try await self.workerLoop(lane: .cellularActive, preferStrictWifi: true, writer: writer)
+                    }
                 }
-            }
-            for _ in 0..<cellWorkers {
-                group.addTask {
-                    try await self.workerLoop(lane: .cellularActive, preferStrictWifi: true, writer: writer)
+                if i < primaryWorkers {
+                    group.addTask {
+                        try await self.workerLoop(lane: .wifiActive, preferStrictWifi: canUseRawCell, writer: writer)
+                    }
                 }
             }
             try await group.waitForAll()
@@ -601,12 +616,20 @@ public actor DualBoostJob {
                 continue
             }
 
-            if lane == .wifiActive { activeWifiCount += 1 } else { activeCellCount += 1 }
+            let (wifiUp, cellUp) = await MainActor.run {
+                (InterfaceAvailabilityMonitor.shared.wifiAvailable, InterfaceAvailabilityMonitor.shared.cellularAvailable)
+            }
+            let useWifiOnlySession = (lane == .wifiActive) && preferStrictWifi && wifiUp && consecutiveTransientErrors == 0
+            let effectiveLane: ChunkLaneState = {
+                if lane == .cellularActive { return .cellularActive }
+                if useWifiOnlySession || wifiUp { return .wifiActive }
+                return cellUp ? .cellularActive : .wifiActive
+            }()
+
+            if effectiveLane == .wifiActive { activeWifiCount += 1 } else { activeCellCount += 1 }
 
             do {
                 if lane == .wifiActive {
-                    let wifiUp = await MainActor.run { InterfaceAvailabilityMonitor.shared.wifiAvailable }
-                    let useWifiOnlySession = preferStrictWifi && wifiUp && consecutiveTransientErrors == 0
                     let sessionToUse = useWifiOnlySession ? wifiSession : resilientSession
 
                     try await fetchChunkViaURLSession(
@@ -615,7 +638,7 @@ public actor DualBoostJob {
                         rangeEnd: chunk.end,
                         writer: writer
                     ) { delta in
-                        await self.markChunkProgress(index: idx, deltaBytes: delta, lane: .wifiActive)
+                        await self.markChunkProgress(index: idx, deltaBytes: delta, lane: effectiveLane)
                     }
                 } else {
                     try await fetchChunkViaCellularNWConnection(
@@ -629,10 +652,10 @@ public actor DualBoostJob {
                     cellErrorCount = 0
                 }
 
-                if lane == .wifiActive { activeWifiCount = max(0, activeWifiCount - 1) } else { activeCellCount = max(0, activeCellCount - 1) }
+                if effectiveLane == .wifiActive { activeWifiCount = max(0, activeWifiCount - 1) } else { activeCellCount = max(0, activeCellCount - 1) }
                 finishChunk(index: idx)
             } catch {
-                if lane == .wifiActive { activeWifiCount = max(0, activeWifiCount - 1) } else { activeCellCount = max(0, activeCellCount - 1) }
+                if effectiveLane == .wifiActive { activeWifiCount = max(0, activeWifiCount - 1) } else { activeCellCount = max(0, activeCellCount - 1) }
                 requeueChunkKeepingProgress(index: idx)
 
                 if isCancelled { throw BoostError.cancelled }
@@ -754,26 +777,50 @@ public actor DualBoostJob {
         }
         params.requiredInterfaceType = .cellular
         params.prohibitExpensivePaths = false
+        params.prohibitConstrainedPaths = false
 
         let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
         let queue = DispatchQueue(label: "com.vntm.bolt.cell.\(chunkID)")
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let lock = NSLock()
             var resumed = false
+            let timeoutItem = DispatchWorkItem {
+                lock.lock()
+                let already = resumed
+                if !resumed { resumed = true }
+                lock.unlock()
+                if !already {
+                    connection.cancel()
+                    cont.resume(throwing: URLError(.timedOut))
+                }
+            }
+            queue.asyncAfter(deadline: .now() + 10.0, execute: timeoutItem)
+
             connection.stateUpdateHandler = { state in
-                guard !resumed else { return }
+                lock.lock()
+                guard !resumed else {
+                    lock.unlock()
+                    return
+                }
                 switch state {
                 case .ready:
                     resumed = true
+                    lock.unlock()
+                    timeoutItem.cancel()
                     cont.resume()
                 case .failed(let err):
                     resumed = true
+                    lock.unlock()
+                    timeoutItem.cancel()
                     cont.resume(throwing: err)
                 case .cancelled:
                     resumed = true
+                    lock.unlock()
+                    timeoutItem.cancel()
                     cont.resume(throwing: BoostError.cancelled)
                 default:
-                    break
+                    lock.unlock()
                 }
             }
             connection.start(queue: queue)
@@ -781,9 +828,13 @@ public actor DualBoostJob {
         defer { connection.cancel() }
 
         let pathWithQuery: String = {
-            let p = url.path.isEmpty ? "/" : url.path
-            if let q = url.query, !q.isEmpty { return "\(p)?\(q)" }
-            return p
+            if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                let p = comps.percentEncodedPath.isEmpty ? "/" : comps.percentEncodedPath
+                if let q = comps.percentEncodedQuery, !q.isEmpty { return "\(p)?\(q)" }
+                return p
+            }
+            let p = url.path(percentEncoded: true)
+            return p.isEmpty ? "/" : p
         }()
         let hostHeader = url.port != nil ? "\(host):\(portValue)" : host
         var headerLines = [
@@ -791,7 +842,8 @@ public actor DualBoostJob {
             "Host: \(hostHeader)",
             "Range: bytes=\(rangeStart)-\(rangeEnd)",
             "User-Agent: \(userAgent)",
-            "Accept: */*"
+            "Accept: */*",
+            "Accept-Encoding: identity"
         ]
         if let referrerURL, !referrerURL.isEmpty {
             headerLines.append("Referer: \(referrerURL)")
@@ -929,8 +981,17 @@ public actor DualBoostJob {
                     totalBytes = response.expectedContentLength
                 }
 
-                activeWifiCount = 1
-                defer { activeWifiCount = 0 }
+                let isOnWifi = await MainActor.run { InterfaceAvailabilityMonitor.shared.wifiAvailable }
+                let isCellOnly = await MainActor.run { !InterfaceAvailabilityMonitor.shared.wifiAvailable && InterfaceAvailabilityMonitor.shared.cellularAvailable }
+                if isCellOnly {
+                    activeCellCount = 1
+                } else {
+                    activeWifiCount = 1
+                }
+                defer {
+                    activeWifiCount = 0
+                    activeCellCount = 0
+                }
 
                 var buffer = Data()
                 buffer.reserveCapacity(65_536)
@@ -942,21 +1003,27 @@ public actor DualBoostJob {
                     if buffer.count >= 65_536 {
                         try writer.write(buffer, at: offset)
                         offset += Int64(buffer.count)
-                        wifiWindowBytes += Int64(buffer.count)
+                        if isCellOnly || !isOnWifi {
+                            cellWindowBytes += Int64(buffer.count)
+                        } else {
+                            wifiWindowBytes += Int64(buffer.count)
+                        }
                         buffer.removeAll(keepingCapacity: true)
                         let now = Date()
                         if now.timeIntervalSince(lastSampleTime) >= 0.35 {
                             let dt = max(0.1, now.timeIntervalSince(lastSampleTime))
                             wifiSpeed = Double(wifiWindowBytes) / dt
+                            cellSpeed = Double(cellWindowBytes) / dt
                             wifiWindowBytes = 0
+                            cellWindowBytes = 0
                             lastSampleTime = now
                             await onProgress(BoostProgressSnapshot(
                                 totalBytes: totalBytes,
                                 receivedBytes: offset,
                                 wifiBytesPerSec: wifiSpeed,
-                                cellularBytesPerSec: 0,
-                                activeWifiConnections: 1,
-                                activeCellularConnections: 0,
+                                cellularBytesPerSec: cellSpeed,
+                                activeWifiConnections: activeWifiCount,
+                                activeCellularConnections: activeCellCount,
                                 supportsByteRanges: false,
                                 eTag: eTag,
                                 lastModified: lastModified,

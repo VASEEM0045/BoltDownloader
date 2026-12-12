@@ -60,6 +60,25 @@ public struct GrabbedPageLink: Identifiable, Equatable {
     public let referrerURL: String?
 }
 
+public struct BoltBrowserBackup: Codable {
+    public var version: Int = 1
+    public var exportedAt: Date = Date()
+    public var bookmarks: [BrowserBookmark]
+    public var history: [BrowserHistoryEntry]
+
+    public init(
+        version: Int = 1,
+        exportedAt: Date = Date(),
+        bookmarks: [BrowserBookmark],
+        history: [BrowserHistoryEntry]
+    ) {
+        self.version = version
+        self.exportedAt = exportedAt
+        self.bookmarks = bookmarks
+        self.history = history
+    }
+}
+
 private struct BrowserPersistedState: Codable {
     var tabs: [BrowserTab]
     var bookmarks: [BrowserBookmark]
@@ -541,6 +560,70 @@ public final class BoltBrowserStore: ObservableObject {
     public func clearHistory() {
         history.removeAll()
         saveState()
+    }
+
+    public func makeBrowserBackupData() -> Data? {
+        let payload = BoltBrowserBackup(bookmarks: bookmarks, history: history)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try? encoder.encode(payload)
+    }
+
+    public func restoreBrowserBackup(from fileURL: URL) throws -> (bookmarksAdded: Int, historyAdded: Int) {
+        let accessed = fileURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { fileURL.stopAccessingSecurityScopedResource() }
+        }
+        let data = try Data(contentsOf: fileURL)
+
+        let isoDecoder = JSONDecoder()
+        isoDecoder.dateDecodingStrategy = .iso8601
+        let defaultDecoder = JSONDecoder()
+
+        let incomingBookmarks: [BrowserBookmark]
+        let incomingHistory: [BrowserHistoryEntry]
+
+        if let backup = (try? isoDecoder.decode(BoltBrowserBackup.self, from: data))
+            ?? (try? defaultDecoder.decode(BoltBrowserBackup.self, from: data)) {
+            incomingBookmarks = backup.bookmarks
+            incomingHistory = backup.history
+        } else if let persisted = (try? defaultDecoder.decode(BrowserPersistedState.self, from: data))
+            ?? (try? isoDecoder.decode(BrowserPersistedState.self, from: data)) {
+            incomingBookmarks = persisted.bookmarks
+            incomingHistory = persisted.history
+        } else {
+            throw NSError(
+                domain: "BoltBrowserBackup",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid backup JSON file. Choose a Bolt browser backup .json file."]
+            )
+        }
+
+        var seenBookmarkURLs = Set(bookmarks.map { $0.urlString })
+        var bookmarksAdded = 0
+        for bm in incomingBookmarks {
+            guard !bm.urlString.isEmpty, seenBookmarkURLs.insert(bm.urlString).inserted else { continue }
+            bookmarks.append(bm)
+            bookmarksAdded += 1
+        }
+        bookmarks.sort { $0.createdAt > $1.createdAt }
+
+        var seenHistoryKeys = Set(history.map { "\($0.urlString)#\(Int($0.visitedAt.timeIntervalSince1970))" })
+        var historyAdded = 0
+        for entry in incomingHistory {
+            let key = "\(entry.urlString)#\(Int(entry.visitedAt.timeIntervalSince1970))"
+            guard !entry.urlString.isEmpty, seenHistoryKeys.insert(key).inserted else { continue }
+            history.append(entry)
+            historyAdded += 1
+        }
+        history.sort { $0.visitedAt > $1.visitedAt }
+        if history.count > 500 {
+            history = Array(history.prefix(500))
+        }
+
+        saveState()
+        return (bookmarksAdded: bookmarksAdded, historyAdded: historyAdded)
     }
 
     // MARK: - Download & Link Refresh Interception
