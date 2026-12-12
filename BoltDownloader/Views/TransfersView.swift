@@ -397,6 +397,7 @@ private struct TransferCardView: View {
     @EnvironmentObject private var themeManager: ThemeManager
     @EnvironmentObject private var coordinator: DownloadCoordinator
     @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var interfaceMonitor: InterfaceAvailabilityMonitor
     @State private var showChunkGrid = false
     @State private var showingDeleteConfirm = false
 
